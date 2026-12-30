@@ -1,0 +1,393 @@
+namespace fw_swarm
+
+priv struct CliMockState {
+    pub models_body: str
+    pub chat_calls: u64
+    pub last_model: str
+}
+
+priv layer CliMockApi(move state: std.sync.Shared<std.sync.Mutex<CliMockState>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        let body = std.sync.Shared.with_mutex(state) { st => st.models_body.clone() }
+        HttpResponse { status: 200u16, body, error: "" }
+    }
+
+    fn chat_completions(_base_url: str, body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let c = std.json.Cursor.new(body_json)
+        let req_model = (c.opt_str("model") catch { std.json.Bad { .. } => .None }) ?? ""
+        let call_no = std.sync.Shared.with_mutex(state) { st =>
+            st.chat_calls += 1u64
+            st.last_model = req_model.clone()
+            st.chat_calls
+        }
+        let resp_body = if body_json.contains("CLI_WORKTREE_EDIT") && call_no == 1u64 {
+            "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"cli1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"target\\\":\\\"old\\\",\\\"replacement\\\":\\\"new\\\"}\"}},{\"id\":\"cli2\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"added.txt\\\",\\\"content\\\":\\\"extra\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}"
+        } else {
+            "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok from ${req_model}\"}}],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":10,\"total_tokens\":35}}"
+        }
+        HttpResponse { status: 200u16, body: resp_body, error: "" }
+    }
+}
+
+priv fn cli_test_catalog() -> str {
+    "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"supports_tools\":true,\"supports_chat\":true},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast\",\"supports_tools\":true,\"supports_chat\":true},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast\",\"supports_tools\":true,\"supports_chat\":true},{\"id\":\"accounts/fireworks/models/kimi-k3p1-pro\",\"supports_tools\":true,\"supports_chat\":false},{\"id\":\"accounts/fireworks/routers/kimi-k3p1-pro-spot\",\"supports_tools\":true,\"supports_chat\":false},{\"id\":\"accounts/fireworks/models/qwen4-max\",\"supports_tools\":true,\"supports_chat\":false},{\"id\":\"accounts/fireworks/routers/qwen4-max-flex\",\"supports_tools\":true,\"supports_chat\":false},{\"id\":\"accounts/fireworks/models/nomic-embed-text\",\"supports_tools\":false,\"supports_chat\":false}]}"
+}
+
+priv fn init_cli_test_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } fails { SwarmError } {
+    let f = std.path.PathFlavor.Posix
+    std.sys.write_text(std.path.join_in(f, repo_dir, "note.txt"), "old value\n") catch {
+        e => { fail swarm_err(ERR_IO, "write note.txt failed: ${e.path}") }
+    }
+    let cmds: Vec<Vec<str>> = [
+        ["init"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "FW Swarm CLI Test"],
+        ["add", "note.txt"],
+        ["commit", "-m", "init"],
+    ]
+    for c in cmds {
+        let out = run_git(repo_dir, c)?
+        if !exit_ok(out.status) {
+            fail swarm_err(ERR_GIT, "git init failed: ${out.stderr}")
+        }
+    }
+}
+
+test "dispatch_cli exits 2 on zero args, exits 0 on top-level and subcommand --help" {
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        // Zero args -> exit 2 + prints usage
+        let empty_args: Vec<str> = []
+        let rc0 = dispatch_cli(empty_args, "")
+        assert rc0 == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // --help -> exit 0
+        let rc_help = dispatch_cli(["--help"], "")
+        assert rc_help == 0u8
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("fw-swarm models")
+        assert help_out.contains("fw-swarm resolve-model")
+        assert help_out.contains("fw-swarm apply")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Unknown command -> exit 2
+        let rc_unk = dispatch_cli(["nonexistent-cmd"], "")
+        assert rc_unk == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("unknown command")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // Every subcommand supports --help and exits 0
+        let subs: Vec<str> = [
+            "check-proxy",
+            "models",
+            "resolve-model",
+            "spawn",
+            "run",
+            "steer",
+            "status",
+            "diff",
+            "apply",
+            "cleanup",
+        ]
+        for sub in subs {
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc = dispatch_cli([sub.clone(), "--help"], "")
+            assert rc == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Usage: fw-swarm ${sub}")
+        }
+    }
+    }
+}
+
+test "dispatch_cli reports 'unknown flag' on trailing unknown flags and validates --mode and numeric flags" {
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        // Trailing unknown flags must report "unknown flag", NEVER "missing value"!
+        let cases: Vec<Vec<str>> = [
+            ["spawn", "--bogus"],
+            ["run", "--bogus"],
+            ["steer", "--bogus"],
+            ["models", "--bogus"],
+            ["resolve-model", "--bogus"],
+            ["apply", "--bogus"],
+            ["cleanup", "--bogus"],
+            ["status", "--bogus"],
+            ["diff", "--bogus"],
+            ["check-proxy", "--bogus"],
+        ]
+        for argv in cases {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = dispatch_cli(argv, "")
+            assert rc == 2u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("unknown flag: --bogus")
+            assert !out.contains("missing value")
+        }
+
+        // Invalid --mode on spawn -> exit 2
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_mode = dispatch_cli(["spawn", "--name", "w1", "--brief", "hi", "--mode", "worktre"], "")
+        assert rc_mode == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid worker mode")
+
+        // Missing value on valid flag -> exit 2
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_missing = dispatch_cli(["spawn", "--name"], "")
+        assert rc_missing == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("missing value for --name")
+
+        // Invalid temperature -> exit 2
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_temp = dispatch_cli(["spawn", "--name", "w1", "--brief", "hi", "--temperature", "9.5"], "")
+        assert rc_temp == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("invalid --temperature")
+    }
+    }
+}
+
+test "dispatch_cli models and resolve-model handle family, speed, tools-only, and list-speeds" {
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        // 1. `models` default shows ALL models (including embedding)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_all = dispatch_cli(["models"], "")
+        assert rc_all == 0u8
+        let all_rep = std.json.decode<ModelListReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert all_rep.total == 8u64
+        assert all_rep.models.contains("accounts/fireworks/models/nomic-embed-text")
+        assert all_rep.entries.len() == 8u64
+
+        // 2. `models --tools-only` excludes non-tool embedding model
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tools = dispatch_cli(["models", "--tools-only"], "")
+        assert rc_tools == 0u8
+        let tools_rep = std.json.decode<ModelListReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert tools_rep.total == 7u64
+        assert !tools_rep.models.contains("accounts/fireworks/models/nomic-embed-text")
+
+        // 3. `models --family deepseek --speed ultrafast`
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_flt = dispatch_cli(["models", "--family", "deepseek", "--speed", "ultrafast"], "")
+        assert rc_flt == 0u8
+        let flt_rep = std.json.decode<ModelListReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert flt_rep.total == 1u64
+        assert flt_rep.models[0] == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+
+        // 4. `resolve-model --model deepseek-flash --speed ultrafast`
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_res = dispatch_cli(["resolve-model", "--model", "deepseek-flash", "--speed", "ultrafast"], "")
+        assert rc_res == 0u8
+        let res = std.json.decode<ModelResolution>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert res.model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+        assert res.speed == "ultrafast"
+        assert res.available_speeds.contains("standard")
+        assert res.available_speeds.contains("ultrafast")
+        assert res.available_speeds.contains("fast")
+
+        // 5. `resolve-model --family qwen --list-speeds`
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_qwen = dispatch_cli(["resolve-model", "--family", "qwen", "--list-speeds"], "")
+        assert rc_qwen == 0u8
+        let qres = std.json.decode<ModelResolution>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qres.model == "accounts/fireworks/models/qwen4-max"
+        assert qres.available_speeds.contains("standard")
+        assert qres.available_speeds.contains("flex")
+
+        // 6. `resolve-model --spec kimi-k3p1-pro@spot`
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_kimi = dispatch_cli(["resolve-model", "--spec", "kimi-k3p1-pro@spot"], "")
+        assert rc_kimi == 0u8
+        let kres = std.json.decode<ModelResolution>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert kres.model == "accounts/fireworks/routers/kimi-k3p1-pro-spot"
+        assert kres.speed == "spot"
+    }
+    }
+}
+
+test "dispatch_cli spawn, status, diff, apply, steer --speed, run, and cleanup work end-to-end" {
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        let f = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-cli-e2e-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_cli_test_repo(repo)?
+
+        // 1. spawn worktree worker with --model deepseek-flash --speed fast --progress
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sp = dispatch_cli(
+            [
+                "spawn",
+                "--name", "coder",
+                "--brief", "CLI_WORKTREE_EDIT",
+                "--repo", repo.clone(),
+                "--mode", "worktree",
+                "--model", "deepseek-flash",
+                "--speed", "fast",
+                "--run-id", "cli/run1",
+                "--state-dir", state_dir.clone(),
+                "--progress",
+            ],
+            "",
+        )
+        assert rc_sp == 0u8
+        let sp_res = std.json.decode<WorkerResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp_res.run_id == "cli-run1"
+        assert sp_res.status == "done"
+        assert sp_res.requested_model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("[fw-swarm] coder")
+
+        // 2. status
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_st = dispatch_cli(["status", "--run", "cli/run1", "--state-dir", state_dir.clone()], "")
+        assert rc_st == 0u8
+        let st_rep = std.json.decode<StatusReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert st_rep.run_id == "cli-run1"
+        assert st_rep.workers.len() == 1u64
+
+        // 3. diff
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_df = dispatch_cli(["diff", "--run", "cli/run1", "--worker", "coder", "--state-dir", state_dir.clone()], "")
+        assert rc_df == 0u8
+        let df_rep = std.json.decode<DiffReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert df_rep.patch.contains("+new value")
+        assert df_rep.untracked_files.contains("added.txt")
+
+        // 4. steer --speed ultrafast (hot-switches speed tier without specifying --model!)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_steer = dispatch_cli(
+            [
+                "steer",
+                "--run", "cli/run1",
+                "--worker", "coder",
+                "--message", "summarize",
+                "--speed", "ultrafast",
+                "--state-dir", state_dir.clone(),
+            ],
+            "",
+        )
+        assert rc_steer == 0u8
+        let steer_res = std.json.decode<WorkerResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert steer_res.requested_model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+
+        // 5. apply --dry-run then real apply
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ap_dry = dispatch_cli(
+            ["apply", "--run", "cli/run1", "--worker", "coder", "--dry-run", "--state-dir", state_dir.clone()],
+            "",
+        )
+        assert rc_ap_dry == 0u8
+        let ap_dry = std.json.decode<ApplyReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ap_dry.dry_run
+        assert ap_dry.applied_files.contains("note.txt")
+        assert ap_dry.applied_files.contains("added.txt")
+        assert std.sys.Fs.read_text(std.path.join_in(f, repo, "note.txt"))? == "old value\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ap = dispatch_cli(
+            ["apply", "--run", "cli/run1", "--worker", "coder", "--state-dir", state_dir.clone()],
+            "",
+        )
+        assert rc_ap == 0u8
+        assert std.sys.Fs.read_text(std.path.join_in(f, repo, "note.txt"))? == "new value\n"
+        assert std.sys.Fs.read_text(std.path.join_in(f, repo, "added.txt"))? == "extra\n"
+
+        // 6. cleanup --purge-state
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_cl = dispatch_cli(
+            ["cleanup", "--run", "cli/run1", "--purge-state", "--state-dir", state_dir.clone()],
+            "",
+        )
+        assert rc_cl == 0u8
+        let cl_rep = std.json.decode<CleanupReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cl_rep.purged_state
+        assert cl_rep.errors.is_empty()
+
+        // 7. `run --spec FILE --speed spot`
+        let spec_file = dir.join("spec.json")?
+        let spec_obj = SwarmSpec {
+            run_id: "cli-run2",
+            state_dir: state_dir.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "kimi-w",
+                    brief: "inspect",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "kimi-k3p1-pro",
+                },
+            ],
+        }
+        std.sys.write_text(spec_file, std.json.encode(spec_obj))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_run = dispatch_cli(["run", "--spec", spec_file, "--speed", "spot"], "")
+        assert rc_run == 0u8
+        let run_sum = std.json.decode<RunSummary>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert run_sum.succeeded == 1u64
+        assert run_sum.workers[0].requested_model == "accounts/fireworks/routers/kimi-k3p1-pro-spot"
+    }
+    }
+}
+
+test "dispatch_cli check-proxy returns structured JSON and exit 1 on unreachable endpoint" {
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        // Port 1 on loopback is closed/refused immediately without external network access.
+        let rc = dispatch_cli(["check-proxy", "--base-url", "http://127.0.0.1:1"], "")
+        assert rc == 1u8
+        let rep = std.json.decode<ProxyCheckResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !rep.unauth_ok
+        assert !rep.auth_ok
+        assert !rep.recommendation.is_empty()
+    }
+    }
+}

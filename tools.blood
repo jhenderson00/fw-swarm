@@ -969,17 +969,3 @@ pub fn execute_tool_req(req: ToolExecRequest) -> ToolOutcome needs { std.sys.Fs,
     }
 }
 
-/// Compatibility wrapper forwarding to `execute_tool_req` until Wave 2 updates `worker.blood`.
-pub fn execute_tool(
-    mode: str,
-    workspace: str,
-    tool_name: str,
-    args_json: str,
-) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
-    execute_tool_req(ToolExecRequest {
-        mode: mode.clone(),
-        workspace: workspace.clone(),
-        tool_name: tool_name.clone(),
-        args_json: args_json.clone(),
-    })
-}

@@ -68,43 +68,43 @@ test "symlink escapes are blocked for read, write, dangling write, grep, and glo
         std.sys.Fs.symlink("inside.txt", std.path.join_in(flavor, ws_root, "link_inside.txt"))?
 
         // Symlink to outside file blocked on read
-        let rd_esc = execute_tool("read-only", ws_root, "read_file", "{\"path\":\"link_secret.txt\"}")
+        let rd_esc = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "read_file", args_json: "{\"path\":\"link_secret.txt\"}" })
         assert rd_esc.is_error
         assert rd_esc.output.contains("escapes workspace root")
 
         // Symlink to outside file blocked on write
-        let wr_esc = execute_tool("worktree", ws_root, "write_file", "{\"path\":\"link_secret.txt\",\"content\":\"pwn\"}")
+        let wr_esc = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: ws_root.clone(), tool_name: "write_file", args_json: "{\"path\":\"link_secret.txt\",\"content\":\"pwn\"}" })
         assert wr_esc.is_error
         assert wr_esc.output.contains("escapes workspace root")
 
         // Dangling symlink pointing outside blocked on write
-        let dang_wr = execute_tool("worktree", ws_root, "write_file", "{\"path\":\"link_dangling.txt\",\"content\":\"pwn\"}")
+        let dang_wr = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: ws_root.clone(), tool_name: "write_file", args_json: "{\"path\":\"link_dangling.txt\",\"content\":\"pwn\"}" })
         assert dang_wr.is_error
         assert dang_wr.output.contains("escapes workspace root")
         assert !(std.sys.Fs.exists(dangling_target)?)
 
         // Write through symlinked directory pointing outside blocked
-        let dir_wr = execute_tool("worktree", ws_root, "write_file", "{\"path\":\"link_outer_dir/new.txt\",\"content\":\"pwn\"}")
+        let dir_wr = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: ws_root.clone(), tool_name: "write_file", args_json: "{\"path\":\"link_outer_dir/new.txt\",\"content\":\"pwn\"}" })
         assert dir_wr.is_error
         assert dir_wr.output.contains("escapes workspace root")
         assert !(std.sys.Fs.exists(std.path.join_in(flavor, outer.path(), "new.txt"))?)
 
         // Direct grep on escaping symlink blocked
-        let gr_esc = execute_tool("read-only", ws_root, "grep", "{\"pattern\":\"TOPSECRET\",\"path\":\"link_secret.txt\"}")
+        let gr_esc = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "grep", args_json: "{\"pattern\":\"TOPSECRET\",\"path\":\"link_secret.txt\"}" })
         assert gr_esc.is_error
         assert gr_esc.output.contains("escapes workspace root")
 
-        let gr_dir_esc = execute_tool("read-only", ws_root, "grep", "{\"pattern\":\"TOPSECRET\",\"path\":\"link_outer_dir\"}")
+        let gr_dir_esc = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "grep", args_json: "{\"pattern\":\"TOPSECRET\",\"path\":\"link_outer_dir\"}" })
         assert gr_dir_esc.is_error
         assert gr_dir_esc.output.contains("escapes workspace root")
 
         // Recursive grep on workspace root must not follow escaping symlinks
-        let gr_root = execute_tool("read-only", ws_root, "grep", "{\"pattern\":\"TOPSECRET_SYMLINK_DATA\"}")
+        let gr_root = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "grep", args_json: "{\"pattern\":\"TOPSECRET_SYMLINK_DATA\"}" })
         assert !gr_root.is_error
         assert gr_root.output == "(no matches)"
 
         // Glob must not leak escaping symlinks
-        let gl = execute_tool("read-only", ws_root, "glob", "{\"pattern\":\"*.txt\"}")
+        let gl = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "glob", args_json: "{\"pattern\":\"*.txt\"}" })
         assert !gl.is_error
         assert gl.output.contains("inside.txt")
         assert !gl.output.contains("link_secret.txt")
@@ -112,7 +112,7 @@ test "symlink escapes are blocked for read, write, dangling write, grep, and glo
         assert !gl.output.contains("secret.txt")
 
         // Symlink confined inside workspace is allowed
-        let rd_ok = execute_tool("read-only", ws_root, "read_file", "{\"path\":\"link_inside.txt\"}")
+        let rd_ok = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "read_file", args_json: "{\"path\":\"link_inside.txt\"}" })
         assert !rd_ok.is_error
         assert rd_ok.output.contains("1: safe content")
     }
@@ -150,36 +150,36 @@ test "read-only mode blocks write_file, edit_file, multi_edit, and run_bash" {
         let root = dir.path()
         std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, root, "hello.txt"), "hi there\n")?
 
-        let rd = execute_tool("read-only", root, "read_file", "{\"path\":\"hello.txt\"}")
+        let rd = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"hello.txt\"}" })
         assert !rd.is_error
         assert rd.output.contains("1: hi there")
         assert rd.output.contains("[lines 1-1 of 1] [EOF]")
 
-        let ls = execute_tool("read-only", root, "list_files", "{}")
+        let ls = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "list_files", args_json: "{}" })
         assert !ls.is_error
         assert ls.output.contains("hello.txt")
 
-        let gl = execute_tool("read-only", root, "glob", "{\"pattern\":\"*.txt\"}")
+        let gl = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "glob", args_json: "{\"pattern\":\"*.txt\"}" })
         assert !gl.is_error
         assert gl.output.contains("hello.txt")
 
-        let gr = execute_tool("read-only", root, "grep", "{\"pattern\":\"there\"}")
+        let gr = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "grep", args_json: "{\"pattern\":\"there\"}" })
         assert !gr.is_error
         assert gr.output.contains("hello.txt")
 
-        let wf = execute_tool("read-only", root, "write_file", "{\"path\":\"x.txt\",\"content\":\"no\"}")
+        let wf = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "write_file", args_json: "{\"path\":\"x.txt\",\"content\":\"no\"}" })
         assert wf.is_error
         assert wf.output.contains("disabled in read-only")
 
-        let ef = execute_tool("read-only", root, "edit_file", "{\"path\":\"hello.txt\",\"target\":\"hi\",\"replacement\":\"bye\"}")
+        let ef = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"hello.txt\",\"target\":\"hi\",\"replacement\":\"bye\"}" })
         assert ef.is_error
         assert ef.output.contains("disabled in read-only")
 
-        let me = execute_tool("read-only", root, "multi_edit", "{\"path\":\"hello.txt\",\"edits\":[{\"target\":\"hi\",\"replacement\":\"bye\"}]}")
+        let me = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "multi_edit", args_json: "{\"path\":\"hello.txt\",\"edits\":[{\"target\":\"hi\",\"replacement\":\"bye\"}]}" })
         assert me.is_error
         assert me.output.contains("disabled in read-only")
 
-        let rb = execute_tool("read-only", root, "run_bash", "{\"command\":\"echo nope\"}")
+        let rb = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "run_bash", args_json: "{\"command\":\"echo nope\"}" })
         assert rb.is_error
         assert rb.output.contains("disabled in read-only")
     }
@@ -196,39 +196,39 @@ test "read_file emits line numbers, footers, truncation hints, and validates ran
         std.sys.write_text(std.path.join_in(flavor, root, "empty.txt"), "")?
 
         // Whole file always has 1-based line numbers + footer + EOF
-        let full = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\"}")
+        let full = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\"}" })
         assert !full.is_error
         assert full.output == "1: one\n2: two\n3: three\n4: four\n[lines 1-4 of 4] [EOF]"
 
         // Sub-range before EOF omits [EOF]
-        let sub = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":2,\"end_line\":3}")
+        let sub = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\",\"start_line\":2,\"end_line\":3}" })
         assert !sub.is_error
         assert sub.output == "2: two\n3: three\n[lines 2-3 of 4]"
 
         // Empty file gives clear message
-        let emp = execute_tool("read-only", root, "read_file", "{\"path\":\"empty.txt\"}")
+        let emp = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"empty.txt\"}" })
         assert !emp.is_error
         assert emp.output.contains("empty file")
 
         // start_line > total gives clear message
-        let past = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":99}")
+        let past = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\",\"start_line\":99}" })
         assert !past.is_error
         assert past.output.contains("exceeds file length")
 
         // Bad ranges rejected
-        let bad_order = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":4,\"end_line\":2}")
+        let bad_order = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\",\"start_line\":4,\"end_line\":2}" })
         assert bad_order.is_error
         assert bad_order.output.contains("exceeds end_line")
 
-        let bad_neg = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":-1}")
+        let bad_neg = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\",\"start_line\":-1}" })
         assert bad_neg.is_error
         assert bad_neg.output.contains("non-negative integer")
 
-        let bad_zero = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":0}")
+        let bad_zero = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\",\"start_line\":0}" })
         assert bad_zero.is_error
         assert bad_zero.output.contains(">= 1")
 
-        let bad_type = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"end_line\":\"abc\"}")
+        let bad_type = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sample.txt\",\"end_line\":\"abc\"}" })
         assert bad_type.is_error
         assert bad_type.output.contains("non-negative integer")
 
@@ -240,7 +240,7 @@ test "read_file emits line numbers, footers, truncation hints, and validates ran
             continue(i + 1u64)
         }
         std.sys.write_text(std.path.join_in(flavor, root, "big.txt"), big.to_str() ?? "")?
-        let trunc = execute_tool("read-only", root, "read_file", "{\"path\":\"big.txt\"}")
+        let trunc = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"big.txt\"}" })
         assert !trunc.is_error
         assert trunc.output.len() <= TOOL_OUTPUT_MAX_BYTES
         assert trunc.output.contains("1: line_1_")
@@ -259,30 +259,30 @@ test "edit_file requires replacement, guards ambiguity, supports replace_all, an
         std.sys.write_text(file_path, "foo bar\nfoo baz\nfoo qux\n")?
 
         // Missing replacement must fail rather than silently deleting target
-        let no_rep = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"bar\"}")
+        let no_rep = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"code.txt\",\"target\":\"bar\"}" })
         assert no_rep.is_error
         assert no_rep.output.contains("replacement")
         assert std.sys.Fs.read_text(file_path)? == "foo bar\nfoo baz\nfoo qux\n"
 
         // Non-string replacement must fail
-        let bad_rep = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"bar\",\"replacement\":123}")
+        let bad_rep = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"code.txt\",\"target\":\"bar\",\"replacement\":123}" })
         assert bad_rep.is_error
         assert bad_rep.output.contains("must be a string")
 
         // Multiple occurrences rejected when replace_all is omitted/false
-        let ambig = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"foo\",\"replacement\":\"FOO\"}")
+        let ambig = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"code.txt\",\"target\":\"foo\",\"replacement\":\"FOO\"}" })
         assert ambig.is_error
         assert ambig.output.contains("3 occurrences")
         assert ambig.output.contains("replace_all")
         assert std.sys.Fs.read_text(file_path)? == "foo bar\nfoo baz\nfoo qux\n"
 
         // replace_all: true replaces all 3 occurrences
-        let all_ok = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"foo\",\"replacement\":\"FOO\",\"replace_all\":true}")
+        let all_ok = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"code.txt\",\"target\":\"foo\",\"replacement\":\"FOO\",\"replace_all\":true}" })
         assert !all_ok.is_error
         assert std.sys.Fs.read_text(file_path)? == "FOO bar\nFOO baz\nFOO qux\n"
 
         // Explicit empty replacement deletes unique match
-        let del_ok = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\" bar\",\"replacement\":\"\"}")
+        let del_ok = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"code.txt\",\"target\":\" bar\",\"replacement\":\"\"}" })
         assert !del_ok.is_error
         assert std.sys.Fs.read_text(file_path)? == "FOO\nFOO baz\nFOO qux\n"
     }
@@ -298,23 +298,13 @@ test "multi_edit applies multiple edits atomically and rolls back on failure" {
         std.sys.write_text(file_path, "alpha=1\nbeta=2\ngamma=3\n")?
 
         // Second edit fails -> file on disk must remain completely unchanged
-        let bad = execute_tool(
-            "worktree",
-            root,
-            "multi_edit",
-            "{\"path\":\"doc.txt\",\"edits\":[{\"target\":\"alpha=1\",\"replacement\":\"alpha=10\"},{\"target\":\"missing\",\"replacement\":\"x\"}]}",
-        )
+        let bad = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "multi_edit", args_json: "{\"path\":\"doc.txt\",\"edits\":[{\"target\":\"alpha=1\",\"replacement\":\"alpha=10\"},{\"target\":\"missing\",\"replacement\":\"x\"}]}" })
         assert bad.is_error
         assert bad.output.contains("edit #2")
         assert std.sys.Fs.read_text(file_path)? == "alpha=1\nbeta=2\ngamma=3\n"
 
         // All edits valid -> written once atomically
-        let ok = execute_tool(
-            "worktree",
-            root,
-            "multi_edit",
-            "{\"path\":\"doc.txt\",\"edits\":[{\"target\":\"alpha=1\",\"replacement\":\"alpha=10\"},{\"target\":\"gamma=3\",\"replacement\":\"gamma=30\"}]}",
-        )
+        let ok = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "multi_edit", args_json: "{\"path\":\"doc.txt\",\"edits\":[{\"target\":\"alpha=1\",\"replacement\":\"alpha=10\"},{\"target\":\"gamma=3\",\"replacement\":\"gamma=30\"}]}" })
         assert !ok.is_error
         assert ok.output.contains("applied 2 edits")
         assert std.sys.Fs.read_text(file_path)? == "alpha=10\nbeta=2\ngamma=30\n"
@@ -359,7 +349,7 @@ test "glob matches wildcards and excludes repo/state directories" {
         assert !g1.output.contains(".blood/")
         assert !g1.output.contains(".custom-state/")
 
-        let g2 = execute_tool("read-only", root, "glob", "{\"pattern\":\"**/*.md\"}")
+        let g2 = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "glob", args_json: "{\"pattern\":\"**/*.md\"}" })
         assert !g2.is_error
         assert g2.output.contains("README.md")
         assert g2.output.contains("docs/sub/guide.md")
@@ -400,13 +390,13 @@ test "grep supports literal, files_with_matches, max_matches, and excludes state
         assert !g_excl.output.contains(".my-state/")
 
         // literal: true matches regex metacharacters verbatim
-        let g_lit = execute_tool("read-only", root, "grep", "{\"pattern\":\"a+b\",\"literal\":true}")
+        let g_lit = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "grep", args_json: "{\"pattern\":\"a+b\",\"literal\":true}" })
         assert !g_lit.is_error
         assert g_lit.output.contains("b.txt")
         assert g_lit.output.contains("a+b literal match")
 
         // files_with_matches: true emits only file paths
-        let g_files = execute_tool("read-only", root, "grep", "{\"pattern\":\"needle\",\"files_with_matches\":true}")
+        let g_files = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "grep", args_json: "{\"pattern\":\"needle\",\"files_with_matches\":true}" })
         assert !g_files.is_error
         assert g_files.output.contains("a.txt")
         assert !g_files.output.contains("needle(1)")
@@ -433,17 +423,17 @@ test "run_bash truncates stdout/stderr with head+tail and rejects invalid timeou
         let root = dir.path()
 
         // Negative or non-int timeout must error clearly
-        let bad_neg = execute_tool("worktree", root, "run_bash", "{\"command\":\"echo hi\",\"timeout_sec\":-5}")
+        let bad_neg = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "run_bash", args_json: "{\"command\":\"echo hi\",\"timeout_sec\":-5}" })
         assert bad_neg.is_error
         assert bad_neg.output.contains("non-negative integer")
 
-        let bad_str = execute_tool("worktree", root, "run_bash", "{\"command\":\"echo hi\",\"timeout_sec\":\"fast\"}")
+        let bad_str = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "run_bash", args_json: "{\"command\":\"echo hi\",\"timeout_sec\":\"fast\"}" })
         assert bad_str.is_error
         assert bad_str.output.contains("non-negative integer")
 
         // Large stdout preserves BOTH head marker and tail marker via truncate_head_tail
         let args = "{\"command\":\"printf 'HEAD_MARKER\\\\n'; python3 -c 'print(chr(120)*25000)'; printf 'TAIL_ERROR_MARKER\\\\n'\"}"
-        let res = execute_tool("worktree", root, "run_bash", args)
+        let res = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "run_bash", args_json: args })
         assert !res.is_error
         assert res.output.contains("HEAD_MARKER")
         assert res.output.contains("TAIL_ERROR_MARKER")
@@ -451,7 +441,7 @@ test "run_bash truncates stdout/stderr with head+tail and rejects invalid timeou
 
         // Independent stderr truncation preserves trailing compiler/error marker
         let err_args = "{\"command\":\"printf 'OUT_HEAD\\\\n'; python3 -c 'print(chr(97)*12000)'; python3 -c 'import sys; sys.stderr.write(chr(69)*12000 + chr(10) + chr(90)*8)'\"}"
-        let res2 = execute_tool("worktree", root, "run_bash", err_args)
+        let res2 = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "run_bash", args_json: err_args })
         assert !res2.is_error
         assert res2.output.contains("OUT_HEAD")
         assert res2.output.contains("ZZZZZZZZ")
@@ -465,23 +455,23 @@ test "execute_tool_req rejects invalid and non-object JSON arguments" {
         defer dir.close_quiet()
         let root = dir.path()
 
-        let arr = execute_tool("read-only", root, "list_files", "[1, 2, 3]")
+        let arr = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "list_files", args_json: "[1, 2, 3]" })
         assert arr.is_error
         assert arr.output.contains("JSON object")
 
-        let str_arg = execute_tool("read-only", root, "list_files", "\"hello\"")
+        let str_arg = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "list_files", args_json: "\"hello\"" })
         assert str_arg.is_error
         assert str_arg.output.contains("JSON object")
 
-        let malformed = execute_tool("read-only", root, "read_file", "{bad json")
+        let malformed = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{bad json" })
         assert malformed.is_error
         assert malformed.output.contains("invalid JSON")
 
-        let trailing = execute_tool("read-only", root, "list_files", "{} trailing")
+        let trailing = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "list_files", args_json: "{} trailing" })
         assert trailing.is_error
         assert trailing.output.contains("trailing")
 
-        let wrong_type = execute_tool("read-only", root, "read_file", "{\"path\":123}")
+        let wrong_type = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":123}" })
         assert wrong_type.is_error
         assert wrong_type.output.contains("must be a string")
     }
@@ -493,21 +483,21 @@ test "worktree mode executes write, edit, and bash safely inside workspace" {
         defer dir.close_quiet()
         let root = dir.path()
 
-        let wf = execute_tool("worktree", root, "write_file", "{\"path\":\"sub/note.txt\",\"content\":\"alpha beta\\n\"}")
+        let wf = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "write_file", args_json: "{\"path\":\"sub/note.txt\",\"content\":\"alpha beta\\n\"}" })
         assert !wf.is_error
 
-        let ef = execute_tool("worktree", root, "edit_file", "{\"path\":\"sub/note.txt\",\"target\":\"beta\",\"replacement\":\"gamma\"}")
+        let ef = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "edit_file", args_json: "{\"path\":\"sub/note.txt\",\"target\":\"beta\",\"replacement\":\"gamma\"}" })
         assert !ef.is_error
 
-        let rd = execute_tool("worktree", root, "read_file", "{\"path\":\"sub/note.txt\"}")
+        let rd = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "read_file", args_json: "{\"path\":\"sub/note.txt\"}" })
         assert !rd.is_error
         assert rd.output == "1: alpha gamma\n[lines 1-1 of 1] [EOF]"
 
-        let rb = execute_tool("worktree", root, "run_bash", "{\"command\":\"cat sub/note.txt\"}")
+        let rb = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "run_bash", args_json: "{\"command\":\"cat sub/note.txt\"}" })
         assert !rb.is_error
         assert rb.output.contains("alpha gamma")
 
-        let esc = execute_tool("worktree", root, "write_file", "{\"path\":\"../escape.txt\",\"content\":\"nope\"}")
+        let esc = execute_tool_req(ToolExecRequest { mode: "worktree", workspace: root.clone(), tool_name: "write_file", args_json: "{\"path\":\"../escape.txt\",\"content\":\"nope\"}" })
         assert esc.is_error
         assert esc.output.contains("escapes workspace root")
     }

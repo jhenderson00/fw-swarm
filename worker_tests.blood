@@ -85,7 +85,7 @@ test "worker run, steer, diff, and cleanup work end-to-end with mocked Fireworks
     let counter = std.sync.Shared.new_mutex(0u64)
     let counter_layer = counter.share()
     defer std.sync.Shared.release_mutex(move counter)
-    provide { std.sys.Host, ScriptedWorkerApi(move counter_layer) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ScriptedWorkerApi(move counter_layer) } {
         let dir = std.r#test.TempDir.with_prefix("fw-swarm-e2e-")?
         defer dir.close_quiet()
         let repo = dir.join("repo")?
@@ -102,14 +102,16 @@ test "worker run, steer, diff, and cleanup work end-to-end with mocked Fireworks
             max_turns: 6u64,
             timeout_sec: 30u64,
         }
-        let res = run_worker(
-            "run1",
+        let res = run_worker_opts(
             task,
-            DEFAULT_BASE_URL,
-            "accounts/fireworks/models/deepseek-v4p1-flash-1214",
-            6u64,
-            30u64,
-            state,
+            WorkerRunOpts {
+                run_id: "run1",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                default_max_turns: 6u64,
+                default_timeout_sec: 30u64,
+                state_dir: state.clone(),
+            },
         )
         assert res.status == "done"
         assert res.turns == 3u64
@@ -120,7 +122,14 @@ test "worker run, steer, diff, and cleanup work end-to-end with mocked Fireworks
         assert res.summary.contains("blood")
 
         // Steer the persisted worker for a second edit pass.
-        let steered = steer_worker("run1", "editor", "Now change blood to blood-v0.0.28", 6u64, 30u64, state, "")?
+        let steered = steer_worker_opts(SteerOpts {
+            run_id: "run1",
+            worker_name: "editor",
+            message: "Now change blood to blood-v0.0.28",
+            max_turns: 6u64,
+            timeout_sec: 30u64,
+            state_dir: state.clone(),
+        })?
         assert steered.status == "done"
         assert steered.turns == 5u64
         assert steered.usage.total_tokens == 980u64

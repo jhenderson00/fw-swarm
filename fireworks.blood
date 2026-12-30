@@ -577,7 +577,11 @@ pub fn call_chat_with_failover(
         if i >= n { break }
         let model = candidates[i]
         let body = build_body(model)
-        let resp = call_chat_with_retry_budget(base_url, body, timeout_sec, max_retries, deadline_ns)
+        let resp = if deadline_ns == 0u64 {
+            call_chat_with_retry(base_url, body, timeout_sec, max_retries)
+        } else {
+            call_chat_with_retry_budget(base_url, body, timeout_sec, max_retries, deadline_ns)
+        }
         if resp.error.is_empty() && resp.status >= 200u16 && resp.status < 300u16 {
             return (model.clone(), resp)
         }

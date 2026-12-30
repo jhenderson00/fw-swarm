@@ -1,0 +1,640 @@
+namespace fw_swarm
+
+priv struct SwarmMockState {
+    pub models_body: str
+    pub list_models_calls: u64
+    pub requested_models: Vec<str>
+    pub worker_steps: Map<str, u64>
+}
+
+priv layer SwarmMockApi(move state: std.sync.Shared<std.sync.Mutex<SwarmMockState>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        let body = std.sync.Shared.with_mutex(state) { st =>
+            st.list_models_calls += 1u64
+            st.models_body.clone()
+        }
+        HttpResponse { status: 200u16, body, error: "" }
+    }
+
+    fn chat_completions(_base_url: str, body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let c = std.json.Cursor.new(body_json)
+        let req_model = (c.opt_str("model") catch { std.json.Bad { .. } => .None }) ?? ""
+        let step_key = if body_json.contains("EDIT_SHARED_A") {
+            "EDIT_SHARED_A"
+        } else if body_json.contains("EDIT_SHARED_B") {
+            "EDIT_SHARED_B"
+        } else if body_json.contains("EDIT_DISJOINT") {
+            "EDIT_DISJOINT"
+        } else if body_json.contains("HIGH_TOKEN_WORK") {
+            "HIGH_TOKEN_WORK"
+        } else {
+            req_model.clone()
+        }
+        let step = std.sync.Shared.with_mutex(state) { st =>
+            st.requested_models.push(req_model.clone())
+            let cur = (st.worker_steps.lookup(step_key) ?? 0u64) + 1u64
+            st.worker_steps.insert(step_key.clone(), cur)
+            cur
+        }
+        // Check brief cue in request body to script different worker actions deterministically.
+        let resp_body = if body_json.contains("EDIT_SHARED_A") {
+            if step == 1u64 {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"ea1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"shared.txt\\\",\\\"target\\\":\\\"base\\\",\\\"replacement\\\":\\\"worker-a\\\"}\"}},{\"id\":\"ea2\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"new_shared.txt\\\",\\\"content\\\":\\\"from a\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10,\"total_tokens\":50}}"
+            } else {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"ea3\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"edited shared from A\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}"
+            }
+        } else if body_json.contains("EDIT_SHARED_B") {
+            if step == 1u64 {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"eb1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"shared.txt\\\",\\\"target\\\":\\\"base\\\",\\\"replacement\\\":\\\"worker-b\\\"}\"}},{\"id\":\"eb2\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"new_shared.txt\\\",\\\"content\\\":\\\"from b\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10,\"total_tokens\":50}}"
+            } else {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"eb3\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"edited shared from B\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}"
+            }
+        } else if body_json.contains("EDIT_DISJOINT") {
+            if step == 1u64 {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"ed1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"disjoint.txt\\\",\\\"content\\\":\\\"solo\\\\n\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}"
+            } else {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"ed2\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"wrote disjoint.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}"
+            }
+        } else if body_json.contains("HIGH_TOKEN_WORK") {
+            "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"heavy work done\"}}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":200,\"total_tokens\":600}}"
+        } else {
+            "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"completed with ${req_model}\"}}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20,\"total_tokens\":80}}"
+        }
+        HttpResponse { status: 200u16, body: resp_body, error: "" }
+    }
+}
+
+priv fn swarm_test_catalog() -> str {
+    "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"supports_tools\":true,\"supports_chat\":true},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast\",\"supports_tools\":true,\"supports_chat\":true},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast\",\"supports_tools\":true,\"supports_chat\":true},{\"id\":\"accounts/fireworks/models/kimi-k3p1-pro\",\"supports_tools\":true,\"supports_chat\":false},{\"id\":\"accounts/fireworks/routers/kimi-k3p1-pro-spot\",\"supports_tools\":true,\"supports_chat\":false},{\"id\":\"accounts/fireworks/models/nomic-embed-text\",\"supports_tools\":false,\"supports_chat\":false}]}"
+}
+
+priv fn init_swarm_test_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } fails { SwarmError } {
+    let f = std.path.PathFlavor.Posix
+    std.sys.write_text(std.path.join_in(f, repo_dir, "shared.txt"), "line1\nbase\nline3\n") catch {
+        e => { fail swarm_err(ERR_IO, "write shared.txt failed: ${e.path}") }
+    }
+    let cmds: Vec<Vec<str>> = [
+        ["init"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "FW Swarm Test"],
+        ["add", "shared.txt"],
+        ["commit", "-m", "initial"],
+    ]
+    for c in cmds {
+        let out = run_git(repo_dir, c)?
+        if !exit_ok(out.status) {
+            fail swarm_err(ERR_GIT, "git setup failed: ${out.stderr}")
+        }
+    }
+}
+
+test "generate_run_id produces unique collision-resistant IDs even under fixed clock" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let seen = Set.new<str>()
+            loop (i: u64 = 0u64) {
+                if i >= 16u64 { break }
+                let id = generate_run_id()
+                assert id.starts_with("run-")
+                assert !seen.contains(id)
+                seen.insert(id)
+                continue(i + 1u64)
+            }
+            assert seen.len() == 16u64
+        }
+    }
+}
+
+test "run_swarm rejects empty tasks, duplicate sanitized names, and invalid worker modes" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        // 1. Empty tasks
+        let empty_res = try { run_swarm(SwarmSpec { tasks: [] }, SwarmOverrides {})? }
+        assert empty_res.is_err()
+        match empty_res {
+            .Err(e) => { assert e.code == ERR_BAD_ARGS },
+            .Ok(_) => { assert false },
+        }
+
+        // 2. Duplicate sanitized names ("w/1" and "w-1" both sanitize to "w-1")
+        let dup_spec = SwarmSpec {
+            tasks: [
+                TaskSpec { name: "w/1", brief: "first", model: "accounts/fireworks/models/deepseek-v4p1-flash-1214" },
+                TaskSpec { name: "w-1", brief: "second", model: "accounts/fireworks/models/deepseek-v4p1-flash-1214" },
+            ],
+        }
+        let dup_res = try { run_swarm(dup_spec, SwarmOverrides {})? }
+        assert dup_res.is_err()
+        match dup_res {
+            .Err(e) => {
+                assert e.code == ERR_BAD_ARGS
+                assert e.message.contains("duplicate task name")
+            },
+            .Ok(_) => { assert false },
+        }
+
+        // 3. Invalid mode typo
+        let bad_mode_spec = SwarmSpec {
+            tasks: [
+                TaskSpec {
+                    name: "typo",
+                    brief: "check",
+                    mode: "worktre",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let bad_mode_res = try { run_swarm(bad_mode_spec, SwarmOverrides {})? }
+        assert bad_mode_res.is_err()
+        match bad_mode_res {
+            .Err(e) => {
+                assert e.code == ERR_BAD_ARGS
+                assert e.message.contains("invalid worker mode")
+            },
+            .Ok(_) => { assert false },
+        }
+    }
+    // None of the rejected specs should have fetched /models.
+    let calls = std.sync.Shared.with_mutex(st) { s => s.list_models_calls }
+    assert calls == 0u64
+}
+
+test "run_swarm skips /models for all-literal tasks and supports heterogeneous models + speeds in parallel" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-het-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, repo, "a.txt"), "hello\n")?
+
+        // 1. All explicit literal IDs with empty speed -> zero /models network calls!
+        let lit_spec = SwarmSpec {
+            run_id: "lit/run 1",
+            state_dir: state_dir.clone(),
+            max_parallel: 2u64,
+            tasks: [
+                TaskSpec {
+                    name: "lit-a",
+                    brief: "inspect a",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "lit-b",
+                    brief: "inspect b",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/kimi-k3p1-pro",
+                },
+            ],
+        }
+        let lit_sum = run_swarm(lit_spec, SwarmOverrides {})?
+        assert lit_sum.run_id == "lit-run-1"
+        assert lit_sum.succeeded == 2u64
+        assert lit_sum.failed == 0u64
+        assert lit_sum.models.len() == 2u64
+        let calls_after_lit = std.sync.Shared.with_mutex(st) { s => s.list_models_calls }
+        assert calls_after_lit == 0u64
+
+        // 2. Heterogeneous per-task symbolic models & speeds: DeepSeek Flash ultrafast + Kimi Pro spot
+        //    plus swarm-level override precedence (CLI override beats spec default, task beats swarm).
+        let het_spec = SwarmSpec {
+            run_id: "het-run",
+            model: "deepseek-flash",
+            speed: "fast",
+            max_parallel: 3u64,
+            state_dir: state_dir.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "ds-ultra",
+                    brief: "fast task",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "deepseek-flash",
+                    speed: "ultrafast",
+                },
+                TaskSpec {
+                    name: "kimi-spot",
+                    brief: "pro spot task",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "kimi-k3p1-pro",
+                    speed: "spot",
+                },
+                TaskSpec {
+                    name: "inherit-swarm",
+                    brief: "inherits swarm override",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                },
+            ],
+        }
+        let het_sum = run_swarm(
+            het_spec,
+            SwarmOverrides {
+                speed: "fast",
+                max_parallel: 3u64,
+            },
+        )?
+        assert het_sum.succeeded == 3u64
+        assert het_sum.failed == 0u64
+        assert het_sum.total_workers == 3u64
+        assert het_sum.workers[0].requested_model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+        assert het_sum.workers[1].requested_model == "accounts/fireworks/routers/kimi-k3p1-pro-spot"
+        assert het_sum.workers[2].requested_model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast"
+        assert het_sum.models.len() == 3u64
+        assert het_sum.models.contains("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast")
+        assert het_sum.models.contains("accounts/fireworks/routers/kimi-k3p1-pro-spot")
+        assert het_sum.models.contains("accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast")
+
+        // Only ONE /models fetch happened across all 3 heterogeneous tasks!
+        let calls_after_het = std.sync.Shared.with_mutex(st) { s => s.list_models_calls }
+        assert calls_after_het == 1u64
+
+        // run-summary.json persisted atomically
+        let sum_path = std.path.join_in(
+            std.path.PathFlavor.Posix,
+            std.path.join_in(std.path.PathFlavor.Posix, state_dir, "het-run"),
+            "run-summary.json",
+        )
+        assert std.sys.Fs.exists(sum_path)?
+    }
+}
+
+test "run_swarm enforces max_total_tokens budget warning and detects cross-worker file conflicts" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-conf-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_swarm_test_repo(repo)?
+
+        // 1. Cross-worker conflict detection (2 workers touch shared.txt + new_shared.txt, 1 touches disjoint.txt)
+        let conf_spec = SwarmSpec {
+            run_id: "conf-run",
+            state_dir: state_dir.clone(),
+            max_parallel: 3u64,
+            tasks: [
+                TaskSpec {
+                    name: "worker-a",
+                    brief: "EDIT_SHARED_A",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "worker-b",
+                    brief: "EDIT_SHARED_B",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/kimi-k3p1-pro",
+                },
+                TaskSpec {
+                    name: "worker-c",
+                    brief: "EDIT_DISJOINT",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-fast",
+                },
+            ],
+        }
+        let conf_sum = run_swarm(conf_spec, SwarmOverrides {})?
+        assert conf_sum.succeeded == 3u64
+        assert conf_sum.conflicts.len() == 2u64
+        let joined_conflicts = std.text.join(conf_sum.conflicts, "\n")
+        assert joined_conflicts.contains("shared.txt")
+        assert joined_conflicts.contains("new_shared.txt")
+        assert joined_conflicts.contains("worker-a")
+        assert joined_conflicts.contains("worker-b")
+        assert !joined_conflicts.contains("disjoint.txt")
+
+        // 2. Budget warning when aggregate tokens exceed max_total_tokens
+        let bud_spec = SwarmSpec {
+            run_id: "budget-run",
+            state_dir: state_dir.clone(),
+            budget: SwarmBudget { max_total_tokens: 500u64 },
+            tasks: [
+                TaskSpec {
+                    name: "heavy",
+                    brief: "HIGH_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let bud_sum = run_swarm(bud_spec, SwarmOverrides {})?
+        assert bud_sum.failed == 1u64
+        assert bud_sum.workers[0].error.contains(ERR_BUDGET)
+        assert !bud_sum.warnings.is_empty()
+        assert bud_sum.warnings[0].contains("max_total_tokens")
+
+        // Clean up worktrees from conf-run
+        let _cleaned = cleanup_run(state_dir, "conf-run", "")?
+    }
+}
+
+test "load_status surfaces corrupt result.json and load_diff includes untracked files" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        let f = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-stat-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_swarm_test_repo(repo)?
+
+        let spec = SwarmSpec {
+            run_id: "stat/run",
+            state_dir: state_dir.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "wt-edit",
+                    brief: "EDIT_SHARED_A",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "ro-check",
+                    brief: "inspect only",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/kimi-k3p1-pro",
+                },
+            ],
+        }
+        let _sum = run_swarm(spec, SwarmOverrides {})?
+
+        // Inject a corrupt result.json in a third worker dir
+        let bad_dir = worker_dir(state_dir, "stat/run", "corrupt-w")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.write_text(std.path.join_in(f, bad_dir, "result.json"), "{not valid json")?
+
+        let status = load_status(state_dir, "stat/run")?
+        assert status.run_id == "stat-run"
+        assert status.workers.len() == 2u64
+        assert status.warnings.len() == 1u64
+        assert status.warnings[0].contains("corrupt-w")
+        assert status.warnings[0].contains("corrupt result.json")
+
+        // Diff on worktree worker includes both tracked patch and untracked file
+        let wt_diff = load_diff(state_dir, "stat/run", "wt-edit")?
+        assert wt_diff.run_id == "stat-run"
+        assert wt_diff.patch.contains("+worker-a")
+        assert wt_diff.untracked_files.contains("new_shared.txt")
+
+        // Diff on read-only worker is cleanly empty
+        let ro_diff = load_diff(state_dir, "stat/run", "ro-check")?
+        assert ro_diff.run_id == "stat-run"
+        assert ro_diff.patch.is_empty()
+        assert ro_diff.untracked_files.is_empty()
+
+        let _cleaned = cleanup_run(state_dir, "stat/run", "")?
+    }
+}
+
+test "apply_worker supports dry-run, applies tracked + untracked changes atomically, and rejects conflicts" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        let f = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-apply-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_swarm_test_repo(repo)?
+
+        let spec = SwarmSpec {
+            run_id: "apply-run",
+            state_dir: state_dir.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "worker-a",
+                    brief: "EDIT_SHARED_A",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "worker-b",
+                    brief: "EDIT_SHARED_B",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/kimi-k3p1-pro",
+                },
+                TaskSpec {
+                    name: "ro-only",
+                    brief: "read only",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let _sum = run_swarm(spec, SwarmOverrides {})?
+
+        // 1. Read-only worker rejected
+        let ro_apply = try { apply_worker(state_dir, "apply-run", "ro-only", false)? }
+        assert ro_apply.is_err()
+        match ro_apply {
+            .Err(e) => { assert e.code == ERR_BAD_ARGS },
+            .Ok(_) => { assert false },
+        }
+
+        // 2. Dry-run succeeds without touching target repo
+        let dry = apply_worker(state_dir, "apply-run", "worker-a", true)?
+        assert dry.dry_run
+        assert dry.applied_files.contains("shared.txt")
+        assert dry.applied_files.contains("new_shared.txt")
+        assert std.sys.Fs.read_text(std.path.join_in(f, repo, "shared.txt"))? == "line1\nbase\nline3\n"
+        assert !(std.sys.Fs.exists(std.path.join_in(f, repo, "new_shared.txt"))?)
+
+        // 3. Real apply updates tracked file AND copies untracked file atomically
+        let applied = apply_worker(state_dir, "apply-run", "worker-a", false)?
+        assert !applied.dry_run
+        assert applied.applied_files.contains("shared.txt")
+        assert applied.applied_files.contains("new_shared.txt")
+        assert std.sys.Fs.read_text(std.path.join_in(f, repo, "shared.txt"))? == "line1\nworker-a\nline3\n"
+        assert std.sys.Fs.read_text(std.path.join_in(f, repo, "new_shared.txt"))? == "from a\n"
+
+        // 4. Applying conflicting worker-b fails with ERR_CONFLICT
+        let conf_apply = try { apply_worker(state_dir, "apply-run", "worker-b", false)? }
+        assert conf_apply.is_err()
+        match conf_apply {
+            .Err(e) => { assert e.code == ERR_CONFLICT },
+            .Ok(_) => { assert false },
+        }
+
+        let _cleaned = cleanup_run(state_dir, "apply-run", "")?
+    }
+}
+
+test "cleanup_run_opts supports dry-run, keep-branch, idempotency, unknown worker error, corrupt meta warning, and purge-state" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        let f = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-clean-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_swarm_test_repo(repo)?
+
+        let spec = SwarmSpec {
+            run_id: "clean-run",
+            state_dir: state_dir.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "wt1",
+                    brief: "EDIT_DISJOINT",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "wt2",
+                    brief: "EDIT_SHARED_A",
+                    repo: repo.clone(),
+                    mode: "worktree",
+                    model: "accounts/fireworks/models/kimi-k3p1-pro",
+                },
+            ],
+        }
+        let sum = run_swarm(spec, SwarmOverrides {})?
+        let wt1_ws = sum.workers[0].workspace.clone()
+        let wt1_branch = sum.workers[0].branch.clone()
+        let wt2_ws = sum.workers[1].workspace.clone()
+        let wt2_branch = sum.workers[1].branch.clone()
+
+        // 1. Unknown --worker fails with ERR_NOT_FOUND
+        let unk = try {
+            cleanup_run_opts(CleanupOpts {
+                state_dir: state_dir.clone(),
+                run_id: "clean-run",
+                only_worker: "does-not-exist",
+            })?
+        }
+        assert unk.is_err()
+        match unk {
+            .Err(e) => { assert e.code == ERR_NOT_FOUND },
+            .Ok(_) => { assert false },
+        }
+
+        // 2. dry_run leaves worktree, branch, and state untouched
+        let dry = cleanup_run_opts(CleanupOpts {
+            state_dir: state_dir.clone(),
+            run_id: "clean-run",
+            only_worker: "wt1",
+            keep_branch: false,
+            dry_run: true,
+            purge_state: true,
+        })?
+        assert dry.removed.contains("wt1")
+        assert !dry.purged_state
+        assert std.sys.Fs.exists(wt1_ws)?
+
+        // 3. keep_branch: true removes worktree while preserving branch
+        let kept = cleanup_run_opts(CleanupOpts {
+            state_dir: state_dir.clone(),
+            run_id: "clean-run",
+            only_worker: "wt1",
+            keep_branch: true,
+            dry_run: false,
+            purge_state: false,
+        })?
+        assert kept.errors.is_empty()
+        assert kept.removed.contains("wt1")
+        assert !(std.sys.Fs.exists(wt1_ws)?)
+        let br_check = run_git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/${wt1_branch}"])?
+        assert exit_ok(br_check.status)
+
+        // 4. Idempotent second cleanup of wt1 (worktree already gone) deletes branch without hard error!
+        let idem = cleanup_run_opts(CleanupOpts {
+            state_dir: state_dir.clone(),
+            run_id: "clean-run",
+            only_worker: "wt1",
+            keep_branch: false,
+            dry_run: false,
+            purge_state: false,
+        })?
+        assert idem.errors.is_empty()
+        assert !idem.warnings.is_empty()
+        let br_after = run_git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/${wt1_branch}"])?
+        assert !exit_ok(br_after.status)
+
+        // 5. Corrupt meta.json surfaced in warnings + purge_state removes entire run dir
+        let bad_wdir = worker_dir(state_dir, "clean-run", "broken")
+        std.sys.Fs.make_dir_all(bad_wdir)?
+        std.sys.write_text(std.path.join_in(f, bad_wdir, "meta.json"), "{corrupt")?
+
+        let purged = cleanup_run_opts(CleanupOpts {
+            state_dir: state_dir.clone(),
+            run_id: "clean-run",
+            purge_state: true,
+        })?
+        assert purged.errors.is_empty()
+        assert purged.purged_state
+        assert !(std.sys.Fs.exists(wt2_ws)?)
+        let wt2_br = run_git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/${wt2_branch}"])?
+        assert !exit_ok(wt2_br.status)
+        let warn_text = std.text.join(purged.warnings, "\n")
+        assert warn_text.contains("broken: corrupt meta.json")
+        let run_dir = std.path.join_in(f, state_dir, "clean-run")
+        assert !(std.sys.Fs.exists(run_dir)?)
+    }
+}

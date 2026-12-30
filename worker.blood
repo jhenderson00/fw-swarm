@@ -1085,25 +1085,6 @@ priv fn slice_candidates_from(candidates: Vec<str>, chosen: str) -> Vec<str> {
     out
 }
 
-priv fn exec_ro_batch_sequential(
-    tool_calls: Vec<ParsedToolCall>,
-    mode: str,
-    workspace: str,
-    state_dir: str,
-) -> Vec<ToolOutcome> needs { std.sys.Fs, std.sys.Process } {
-    let out: Vec<ToolOutcome> = []
-    for tc in tool_calls {
-        out.push(execute_tool_req(ToolExecRequest {
-            mode: mode.clone(),
-            workspace: workspace.clone(),
-            tool_name: tc.name.clone(),
-            args_json: tc.arguments.clone(),
-            state_dir: state_dir.clone(),
-        }))
-    }
-    out
-}
-
 priv fn exec_ro_batch_parallel(
     tool_calls: Vec<ParsedToolCall>,
     mode: str,
@@ -1574,44 +1555,6 @@ pub fn run_worker_opts(
     }
 }
 
-/// Compatibility wrapper preserving legacy `run_worker` signature & effect set
-/// until Wave 3 migrates `swarm.blood` and `main.blood` to `run_worker_opts`.
-pub fn run_worker(
-    run_id: str,
-    task: TaskSpec,
-    base_url: str,
-    default_model: str,
-    default_max_turns: u64,
-    default_timeout_sec: u64,
-    state_dir: str,
-) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let start_ns = std.sys.Clock.now()
-    let opts = WorkerRunOpts {
-        run_id: run_id.clone(),
-        base_url: base_url.clone(),
-        default_model: default_model.clone(),
-        default_max_turns,
-        default_timeout_sec,
-        state_dir: state_dir.clone(),
-    }
-    match prepare_worker_start(task, opts, start_ns) {
-        .Err(err_res) => err_res,
-        .Ok((meta, messages, cfg)) => {
-            run_agent_loop_core(
-                move meta,
-                move messages,
-                [],
-                UsageSummary {},
-                [],
-                [],
-                cfg,
-                |tcs, mode, ws, sdir| exec_ro_batch_sequential(tcs, mode, ws, sdir),
-                |_line| (),
-            )
-        },
-    }
-}
-
 priv struct PreparedSteer {
     pub meta: WorkerMeta
     pub messages: Vec<str>
@@ -1780,37 +1723,3 @@ pub fn steer_worker_opts(
     )
 }
 
-/// Compatibility wrapper preserving legacy `steer_worker` signature & effect set
-/// until Wave 3 migrates `main.blood` to `steer_worker_opts`.
-pub fn steer_worker(
-    run_id: str,
-    worker_name: str,
-    message: str,
-    max_turns: u64,
-    timeout_sec: u64,
-    state_dir: str,
-    base_url_override: str,
-) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SwarmError } {
-    let start_ns = std.sys.Clock.now()
-    let opts = SteerOpts {
-        run_id: run_id.clone(),
-        worker_name: worker_name.clone(),
-        message: message.clone(),
-        max_turns,
-        timeout_sec,
-        state_dir: state_dir.clone(),
-        base_url_override: base_url_override.clone(),
-    }
-    let prep = prepare_steer(opts, start_ns)?
-    run_agent_loop_core(
-        move prep.meta,
-        move prep.messages,
-        move prep.provenance,
-        move prep.usage,
-        move prep.observed,
-        move prep.warnings,
-        prep.cfg,
-        |tcs, mode, ws, sdir| exec_ro_batch_sequential(tcs, mode, ws, sdir),
-        |_line| (),
-    )
-}
