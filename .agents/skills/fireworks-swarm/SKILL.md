@@ -45,13 +45,13 @@ Every model and speed/router tier exposed by Fireworks `/models` works (`standar
    ```bash
    fw-swarm --version   # check PATH or $HOME/.local/bin/fw-swarm
    ```
-   If `fw-swarm` is missing in another project's VM, install the prebuilt SHA256-verified release binary (~1s, no Blood/Clang needed):
+   If `fw-swarm` is missing in another project's VM, install via the public `install.sh` (uses the SHA256-verified prebuilt release binary once published, ~1s, and automatically falls back to building from the public repo otherwise):
    ```bash
-   curl -fsSL https://github.com/jhenderson00/fw-swarm/releases/latest/download/install.sh | bash
+   curl -fsSL https://raw.githubusercontent.com/jhenderson00/fw-swarm/main/install.sh | bash
    export PATH="$HOME/.local/bin:$PATH"
    ```
    - Supports `FW_SWARM_VERSION=v0.2.0` and `FW_SWARM_INSTALL_DIR=...`.
-   - If outbound GitHub downloads are blocked by an environment's host allowlist, allow `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`, or preinstall using that command in the Environment setup script.
+   - If outbound GitHub downloads are blocked by an environment's host allowlist, allow `raw.githubusercontent.com`, `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`, or preinstall using that command in the Environment setup script.
 2. **Verify proxy/auth reachability (3 parallel probes):**
    ```bash
    fw-swarm check-proxy
