@@ -1,44 +1,80 @@
 # `fw-swarm` (Blood `v0.0.28`)
 
-A pure-`std` Blood worker runner that lets **Gemini Neon** (as orchestrator and verifier) fan out parallel **DeepSeek Flash (latest)** workers on **Fireworks AI** inside **Antigravity Remote Agents**.
+A pure-`std` Blood multi-model worker runner that lets **Gemini Neon** (as orchestrator and verifier) fan out parallel workers across **any Fireworks AI model and speed/router tier** inside **Antigravity Remote Agents** or local environments.
 
-## Architecture
+## Architecture & Highlights
 
 - **Orchestrator / Verifier:** Gemini Neon in Antigravity Remote Agents (App **Remote** mode, `antigravity.google.com`, or `agy --remote-agent`).
-- **Workers:** Parallel DeepSeek Flash coding/investigation agents executed by `fw-swarm` using Blood's `std.tasks.for_n_bounded` structured concurrency.
-- **Auth & TLS:** Calls `curl` via `std.sys.Process` so Antigravity Remote Agents' `HTTPS_PROXY`, proxy CA certificates, and **Network Secrets** header injection work automatically without unaudited TLS code. When `FIREWORKS_API_KEY` is unset (the Remote Agents default), `fw-swarm` **omits** the `Authorization` header so Antigravity's egress proxy injects `Authorization: Bearer <secret>` for `api.fireworks.ai` cleanly.
-- **Isolation:**
-  - `read-only` mode exposes only `read_file`, `list_files`, `grep`, and `finish`, and refuses write/shell tool calls.
-  - `worktree` mode creates an isolated `git worktree` and branch `fw-swarm/<run_id>/<worker_name>` per worker and confines file paths to the workspace root.
-- **Testability:** Fireworks HTTP calls sit behind Blood's typed `FireworksApi` service (`CurlFireworksApi` live layer; mocked layers in `*_tests.blood`).
+- **Universal Fireworks Model & Speed Support:** Works with the full live Fireworks `/models` catalog — zero DeepSeek-only restriction (defaults to the latest DeepSeek Flash snapshot when unspecified, and supports DeepSeek, Kimi, GLM, Qwen, MiniMax, Ember, Nemotron, GPT-OSS, Inkling, Muse, `firerouter/auto`, or any future model/router ID).
+- **Dynamic Speed & Router Tiers:** Supports `standard` (`models/`), `fast`, `ultrafast`, `flex`, `spot`, `flex-spot`, `us`, `us-spot`, `auto` (`firerouter/auto`), and any future `-<tag>` router suffix via `--speed`, `family@speed` specs, or per-task `speed` fields — plus live speed/model switching on `steer`.
+- **Capability Filtering:** Symbolic queries automatically filter out models with `supports_tools: false` and non-agent artifacts (`embedding`, `reranker`, `gguf`, `base`, `vl`, `vision`).
+- **Structured Concurrency:** Executes parallel swarm workers via Blood's `std.tasks.for_n_bounded` and runs consecutive read-only tool batches (`read_file`, `list_files`, `glob`, `grep`) in parallel inside each worker turn.
+- **Auth & Transport Hardening:**
+  - Uses `curl` via `std.sys.Process` so Antigravity Remote Agents' `HTTPS_PROXY`, proxy CA certificates, and **Network Secrets** header injection work automatically without unaudited TLS code.
+  - Pipes JSON request bodies over `stdin` (`--data-binary @-`) and passes `Authorization` via a `0600` temp `-K` config file (never on `argv`) with CR/LF header-injection rejection.
+  - Respects HTTP `Retry-After` headers with bounded exponential backoff.
+  - `check-proxy` runs **3 parallel probes** (`unauth`, `dummy_auth`, and `auth` when `FIREWORKS_API_KEY` is set) and exits `0` whenever `unauth_ok || auth_ok`.
+- **Isolation & Safety:**
+  - `read-only` mode exposes `read_file`, `list_files`, `glob`, `grep`, and `finish`, and refuses write/shell tool calls.
+  - `worktree` mode creates an isolated `git worktree` and branch `fw-swarm/<run_id>/<worker_name>` (configurable via `--base-ref`), adds `write_file`, `edit_file` (unique-match by default, atomic write, optional `replace_all`), `multi_edit` (in-memory validated atomic batch), and `run_bash`, and confines all relative/absolute paths and symlinks (including dangling symlinks via `lstat`) strictly to the workspace root.
+- **Token Efficiency & Provenance:**
+  - Strips `reasoning_content` (and non-protocol fields) before persisting and replaying conversation history, eliminating multi-turn context bloat.
+  - Router-aware `models_match` verifies provenance across direct `models/`, speed `routers/`, and `auto`/`firerouter/auto` without false `model_mismatch` alerts.
+  - `diff` and `apply` include both tracked changes and **untracked new files**; `run` reports cross-worker file `conflicts` automatically.
+- **Testability:** Fireworks HTTP calls sit behind Blood's typed `FireworksApi` service (`CurlFireworksApi` / `CurlFireworksApiWithKey` live layers; mocked layers in `*_tests.blood`).
+
+## Model Specs & Speed Tiers
+
+Model selection accepts:
+- **Empty / default:** Latest `deepseek-flash` (`standard` tier).
+- **Symbolic aliases:** `@fast` / `@latest` (latest DeepSeek Flash), `@standard` (latest DeepSeek Flash from `models/`), `@strong` (highest-ranked flagship tool-capable model, e.g. `qwen4-max`), `@auto` (`firerouter/auto` with fallbacks).
+- **Family or short name + optional `@<speed>`:** e.g. `deepseek-flash@ultrafast`, `kimi-k3p1-pro@ultrafast`, `glm-5p3-flash@flex-spot`, `ember-1@spot`, `qwen4-max@standard`, or separate `--model <family> --speed <tier>`.
+- **Literal Fireworks IDs:** Full `accounts/fireworks/models/...`, `accounts/fireworks/routers/...`, `auto`, or `firerouter/auto`.
+
+Supported speed tiers: `standard`, `fast`, `ultrafast`, `flex`, `spot`, `flex-spot`, `us`, `us-spot`, `auto`, plus any future `-<tag>` router suffix. Note that `spot` / `flex-spot` / `us-spot` routers may require account-level entitlement on Fireworks (otherwise the API returns HTTP `403 permission_denied`).
 
 ## Antigravity Remote Agent Setup
 
 1. Confirm your **Network Secret** in **Settings > Environments > Network secrets**:
    - **Host:** `api.fireworks.ai`
    - **Auth:** Bearer token (`FIREWORKS_API_KEY`)
-2. Attach the repo containing `.agents/environment.json` and `.agents/skills/fireworks-swarm/SKILL.md` to a **Remote** project (or upload `.agents/skills/fireworks-swarm/` under **Plugins > Skills > + Add Skill** so it is available across all Remote projects).
-3. Inside the Remote session, verify proxy injection and model resolution:
+2. Attach the repo containing `.agents/environment.json` and `.agents/skills/fireworks-swarm/SKILL.md` to a **Remote** project (or upload `.agents/skills/fireworks-swarm/` under **Plugins > Skills > + Add Skill**).
+3. Inside the Remote session, verify proxy injection/auth and browse available models:
    ```bash
    fw-swarm check-proxy
-   fw-swarm resolve-model
+   fw-swarm models --tools-only
+   fw-swarm resolve-model --spec deepseek-flash@ultrafast --list-speeds
    ```
+   - `check-proxy` exits `0` when `unauth_ok || auth_ok`.
+   - In keyless proxy-injection mode (`FIREWORKS_API_KEY` unset), expect `unauth_ok: true`.
+   - In proxy-swapped Network Secret mode (`FIREWORKS_API_KEY` exported as a stand-in value by Remote Agents), expect `auth_ok: true` and keep `FIREWORKS_API_KEY` set (never print or log it).
 
 ## CLI Reference
 
 ```bash
 fw-swarm --help
 fw-swarm check-proxy [--base-url URL]
-fw-swarm resolve-model [--base-url URL] [--timeout-sec S]
-fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--run-id ID] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL]
-fw-swarm run --spec FILE [--model ID] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL]
-fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL]
+fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]
+fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]
+fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+fw-swarm run --spec FILE [--model ID] [--speed TIER] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
 fw-swarm status --run RUN_ID [--state-dir DIR]
 fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]
-fw-swarm cleanup --run RUN_ID [--worker NAME] [--state-dir DIR]
+fw-swarm apply --run RUN_ID --worker NAME [--dry-run] [--state-dir DIR]
+fw-swarm cleanup --run RUN_ID [--worker NAME] [--keep-branch] [--dry-run] [--purge-state] [--state-dir DIR]
 ```
 
-All commands emit machine-readable JSON on `stdout` and human-readable errors on `stderr`. Persisted worker state (`meta.json`, `messages.json`, `provenance.json`, `result.json`) lives under `<state_dir>/<run_id>/<worker_name>/` (default `.fw-swarm`).
+### Subcommand Notes
+
+- **`models`**: Queries `/models` and emits `{base_url, total, models, entries}` where each `ModelInfo` entry includes `id`, `base_model`, `kind`, `speed`, `supports_chat`, `supports_tools`, `context_length`, and `created`. Filter with `--family`, `--speed`, and `--tools-only` (or `--all`).
+- **`resolve-model`**: Resolves `--spec`, `--model`, `--family`, and `--speed` against `/models` (optionally cached under `--state-dir`) and lists discovered speeds (`--list-speeds`).
+- **`spawn` / `run`**: Supports `--model` and `--speed` globally or per-task in the spec JSON, `--base-ref` for worktree creation, `--max-tokens` / `--temperature`, swarm budgets (`--max-total-tokens`, `--max-wall-sec`, or `budget` in spec JSON), and streaming progress (`--progress` human lines or `--json-events` NDJSON on `stderr`).
+- **`steer`**: Resumes a persisted worker conversation and optionally switches model (`--model`) or speed tier (`--speed`) mid-session while preserving provenance.
+- **`diff` / `apply`**: `diff` outputs tracked patches plus `untracked_files`; `apply` validates (`--dry-run`) and cleanly applies both tracked patches and untracked new files into the target repo.
+- **`cleanup`**: Removes worktrees and branches (`--keep-branch` retains branches, `--dry-run` previews actions, `--purge-state` also deletes `<state_dir>/<run_id>`).
+
+All commands emit machine-readable JSON on `stdout` and human-readable errors / optional progress events on `stderr`. Persisted worker state (`meta.json`, `messages.json`, `provenance.json`, `result.json`) lives under `<state_dir>/<run_id>/<worker_name>/` (default `.fw-swarm`).
 
 ## Local Development & Verification
 
@@ -52,4 +88,4 @@ BLOOD_CPU=generic blood build --release -o dist/fw-swarm
 ./dist/fw-swarm --help
 ```
 
-For local live testing (outside Remote Agents), export `FIREWORKS_API_KEY` in your shell before running `fw-swarm check-proxy` or `fw-swarm resolve-model`.
+For local live testing (outside Remote Agents), export `FIREWORKS_API_KEY` in your shell before running `fw-swarm check-proxy`, `fw-swarm models`, or `fw-swarm resolve-model`.
