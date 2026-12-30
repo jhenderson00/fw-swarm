@@ -5,7 +5,19 @@ pub const DEFAULT_STATE_DIR: str = ".fw-swarm"
 pub const DEFAULT_MAX_TURNS: u64 = 16u64
 pub const DEFAULT_TIMEOUT_SEC: u64 = 120u64
 pub const DEFAULT_MAX_PARALLEL: u64 = 4u64
+pub const DEFAULT_MAX_TOKENS: u64 = 8192u64
 pub const TOOL_OUTPUT_MAX_BYTES: u64 = 16384u64
+
+pub const ERR_BAD_ARGS: str = "bad_args"
+pub const ERR_IO: str = "io"
+pub const ERR_BAD_JSON: str = "bad_json"
+pub const ERR_GIT: str = "git"
+pub const ERR_HTTP: str = "http"
+pub const ERR_NOT_FOUND: str = "not_found"
+pub const ERR_TOOL: str = "tool"
+pub const ERR_NO_MODEL: str = "no_matching_model"
+pub const ERR_CONFLICT: str = "conflict"
+pub const ERR_BUDGET: str = "budget_exceeded"
 
 @derive(std.Json)
 pub struct HttpResponse {
@@ -24,12 +36,22 @@ pub struct ProxyCheckResult {
     pub local_key_present: bool
     pub recommendation: str
     pub error: str
+    pub auth_status: u16 = 0u16
+    pub auth_ok: bool = false
+    pub errors: Vec<str> = []
 }
 
 @derive(std.Json)
 pub struct ModelResolution {
     pub model: str
     pub candidates: Vec<str>
+}
+
+@derive(Copy, std.Json)
+pub struct SwarmBudget {
+    pub max_total_tokens: u64 = 0u64
+    pub max_wall_sec: u64 = 0u64
+    pub max_tokens_per_task: u64 = 0u64
 }
 
 @derive(std.Json)
@@ -41,6 +63,9 @@ pub struct TaskSpec {
     pub model: str = ""
     pub max_turns: u64 = 0u64
     pub timeout_sec: u64 = 0u64
+    pub base_ref: str = "HEAD"
+    pub max_tokens: u64 = 0u64
+    pub temperature: f64 = -1.0f64
 }
 
 @derive(std.Json)
@@ -53,6 +78,12 @@ pub struct SwarmSpec {
     pub timeout_sec: u64 = 120u64
     pub state_dir: str = ".fw-swarm"
     pub tasks: Vec<TaskSpec>
+    pub base_ref: str = "HEAD"
+    pub max_tokens: u64 = 0u64
+    pub temperature: f64 = -1.0f64
+    pub budget: SwarmBudget = SwarmBudget {}
+    pub progress: bool = false
+    pub json_events: bool = false
 }
 
 @derive(std.Json)
@@ -65,9 +96,10 @@ pub struct TurnProvenance {
     pub total_tokens: u64
     pub tool_calls: u64
     pub http_status: u16
+    pub finish_reason: str = ""
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct UsageSummary {
     pub prompt_tokens: u64 = 0u64
     pub completion_tokens: u64 = 0u64
@@ -86,6 +118,9 @@ pub struct WorkerMeta {
     pub base_url: str
     pub state_dir: str
     pub created_at_ns: i64
+    pub max_turns: u64 = 16u64
+    pub timeout_sec: u64 = 120u64
+    pub base_ref: str = "HEAD"
 }
 
 @derive(std.Json)
@@ -105,6 +140,8 @@ pub struct WorkerResult {
     pub error: str
     pub diff_stat: str
     pub duration_ms: u64
+    pub finish_reason: str = ""
+    pub warnings: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -117,12 +154,16 @@ pub struct RunSummary {
     pub failed: u64
     pub total_usage: UsageSummary
     pub workers: Vec<WorkerResult>
+    pub models: Vec<str> = []
+    pub conflicts: Vec<str> = []
+    pub warnings: Vec<str> = []
 }
 
 @derive(std.Json)
 pub struct StatusReport {
     pub run_id: str
     pub workers: Vec<WorkerResult>
+    pub warnings: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -133,6 +174,8 @@ pub struct DiffReport {
     pub workspace: str
     pub diff_stat: str
     pub patch: str
+    pub untracked_files: Vec<str> = []
+    pub warnings: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -140,6 +183,26 @@ pub struct CleanupReport {
     pub run_id: str
     pub removed: Vec<str>
     pub errors: Vec<str>
+    pub warnings: Vec<str> = []
+    pub purged_state: bool = false
+}
+
+@derive(std.Json)
+pub struct ApplyReport {
+    pub run_id: str
+    pub worker: str
+    pub branch: str
+    pub dry_run: bool
+    pub applied_files: Vec<str>
+    pub warnings: Vec<str>
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct ModelListReport {
+    pub base_url: str
+    pub total: u64
+    pub models: Vec<str>
 }
 
 @derive(std.Json)
@@ -152,8 +215,62 @@ pub struct SwarmError {
     pub message: str
 }
 
+pub struct ToolExecRequest {
+    pub mode: str
+    pub workspace: str
+    pub tool_name: str
+    pub args_json: str
+    pub state_dir: str = ".fw-swarm"
+}
+
+pub struct WorktreeRequest {
+    pub repo: str
+    pub run_id: str
+    pub worker_name: str
+    pub state_dir: str
+    pub base_ref: str = "HEAD"
+}
+
+pub struct WorkerRunOpts {
+    pub run_id: str
+    pub base_url: str
+    pub default_model: str
+    pub fallback_models: Vec<str> = []
+    pub default_max_turns: u64 = 16u64
+    pub default_timeout_sec: u64 = 120u64
+    pub default_max_tokens: u64 = 8192u64
+    pub default_temperature: f64 = -1.0f64
+    pub default_base_ref: str = "HEAD"
+    pub state_dir: str = ".fw-swarm"
+    pub max_tokens_budget: u64 = 0u64
+    pub max_wall_sec: u64 = 0u64
+    pub progress: bool = false
+    pub json_events: bool = false
+}
+
+pub struct SteerOpts {
+    pub run_id: str
+    pub worker_name: str
+    pub message: str
+    pub model_override: str = ""
+    pub max_turns: u64 = 0u64
+    pub timeout_sec: u64 = 0u64
+    pub state_dir: str = ".fw-swarm"
+    pub base_url_override: str = ""
+    pub progress: bool = false
+    pub json_events: bool = false
+}
+
 pub fn swarm_err(code: str, message: str) -> SwarmError {
     SwarmError { code: code.clone(), message: message.clone() }
+}
+
+pub fn exit_code_for_error(code: str) -> u8 {
+    if code == ERR_BAD_ARGS {
+        2u8
+    } else {
+        1u8
+    }
 }
 
 pub fn format_error(e: SwarmError) -> str {
@@ -187,6 +304,48 @@ pub fn normalize_base_url(url: str) -> str {
     }
 }
 
+pub fn canonical_model_short_name(id: str) -> str {
+    let trimmed = id.trim()
+    let models_prefix = "accounts/fireworks/models/"
+    if trimmed.starts_with(models_prefix) {
+        return trimmed[models_prefix.len()..trimmed.len()].clone()
+    }
+    let routers_prefix = "accounts/fireworks/routers/"
+    if trimmed.starts_with(routers_prefix) {
+        return trimmed[routers_prefix.len()..trimmed.len()].clone()
+    }
+    trimmed
+}
+
+pub fn models_match(requested: str, returned: str) -> bool {
+    let req = requested.trim()
+    let ret = returned.trim()
+    if req == ret {
+        return true
+    }
+    if req.is_empty() || ret.is_empty() {
+        return false
+    }
+    let req_short = canonical_model_short_name(req)
+    let ret_short = canonical_model_short_name(ret)
+    !req_short.is_empty() && req_short == ret_short
+}
+
+pub fn validate_worker_mode(mode: str) -> str fails { SwarmError } {
+    let m = mode.trim()
+    if m.is_empty() || m == "read-only" {
+        "read-only"
+    } else if m == "worktree" {
+        "worktree"
+    } else {
+        fail swarm_err(ERR_BAD_ARGS, "invalid worker mode '${m}': expected 'read-only' or 'worktree'")
+    }
+}
+
+pub fn is_read_only_tool(name: str) -> bool {
+    name == "read_file" || name == "list_files" || name == "grep" || name == "glob"
+}
+
 pub fn sanitize_id(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let n = raw.len()
@@ -200,17 +359,32 @@ pub fn sanitize_id(raw: str) -> str {
             || b == '_'
             || b == '.'
         if ok {
-            out.push_byte(b)
+            if b != '.' || !out.is_empty() {
+                out.push_byte(b)
+            }
         } else {
             out.push_byte('-')
         }
         continue(i + 1u64)
     }
     let s = out.to_str() ?? "item"
-    if s.is_empty() || s == "." || s == ".." {
+    if s.is_empty() {
         "item"
     } else {
         s
+    }
+}
+
+pub fn ceil_char_boundary(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n {
+        return n
+    }
+    loop (i: u64 = at) {
+        if i >= n || s.is_char_boundary(i) {
+            break i
+        }
+        continue(i + 1u64)
     }
 }
 
@@ -222,6 +396,32 @@ pub fn truncate_text(s: str, max_bytes: u64) -> str {
     let out = s[0..cut].clone()
     out.push("\n... [truncated ${s.len() - cut} bytes]")
     out
+}
+
+pub fn truncate_head_tail(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let head_budget = max_bytes / 2u64
+    let tail_budget = max_bytes - head_budget
+    let head_end = s.floor_char_boundary(head_budget)
+    let tail_start = ceil_char_boundary(s, s.len() - tail_budget)
+    let omitted = tail_start - head_end
+    let out = s[0..head_end].clone()
+    out.push("\n... [truncated ${omitted} bytes]\n")
+    out.push(s[tail_start..s.len()])
+    out
+}
+
+pub fn read_text_or_fail(path: str) -> str needs { std.sys.Fs } fails { SwarmError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail swarm_err(ERR_IO, "could not read ${err_path}: ${kind.message()}")
+        }
+        std.Malformed { at } => {
+            fail swarm_err(ERR_BAD_JSON, "invalid UTF-8 in ${path} at byte ${at}")
+        }
+    }
 }
 
 pub fn usage_add(a: UsageSummary, b: UsageSummary) -> UsageSummary {
