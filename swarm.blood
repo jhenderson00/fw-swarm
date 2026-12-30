@@ -12,6 +12,29 @@ pub struct SwarmOverrides {
     pub json_events: bool = false
     pub max_total_tokens: u64 = 0u64
     pub max_wall_sec: u64 = 0u64
+    pub fallback_standard: bool = false
+}
+
+priv fn push_unique_canonical_model(mut list: Vec<str>, item: str) {
+    let trimmed = item.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let short_item = canonical_model_short_name(trimmed)
+    let item_is_full = trimmed.starts_with("accounts/")
+    let n = list.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let existing = list[i]
+        if existing == trimmed || canonical_model_short_name(existing) == short_item {
+            if item_is_full && !existing.starts_with("accounts/") {
+                list[i] = trimmed.clone()
+            }
+            return
+        }
+        continue(i + 1u64)
+    }
+    list.push(trimmed.clone())
 }
 
 pub fn generate_run_id() -> str needs { std.sys.Clock, std.sys.Fs } {
@@ -268,12 +291,22 @@ pub fn run_swarm(
     let resolved_models: Vec<str> = []
     let resolved_speeds: Vec<str> = []
     let resolved_candidates: Vec<Vec<str>> = []
+    let task_fallback_standard: Vec<bool> = []
     loop (i: u64 = 0u64) {
         if i >= n { break }
         let res = resolve_model_with_speed(models_json, task_model_specs[i], task_speeds[i])?
+        let eff_fb_std = ov.fallback_standard || spec.fallback_standard || spec.tasks[i].fallback_standard
+        let cands = res.candidates
+        if eff_fb_std {
+            match resolve_standard_fallback_model(models_json, res.model) {
+                .Some(std_id) => { push_unique_str(mut cands, std_id) },
+                .None => (),
+            }
+        }
         resolved_models.push(res.model)
         resolved_speeds.push(res.speed)
-        resolved_candidates.push(res.candidates)
+        resolved_candidates.push(cands)
+        task_fallback_standard.push(eff_fb_std)
         continue(i + 1u64)
     }
 
@@ -294,6 +327,7 @@ pub fn run_swarm(
         task.mode = norm_modes[idx].clone()
         task.model = resolved_models[idx].clone()
         task.speed = resolved_speeds[idx].clone()
+        task.fallback_standard = task_fallback_standard[idx]
         let opts = WorkerRunOpts {
             run_id: run_id.clone(),
             base_url: base_url.clone(),
@@ -310,6 +344,7 @@ pub fn run_swarm(
             max_wall_sec,
             progress: eff_progress,
             json_events: eff_json_events,
+            fallback_standard: task_fallback_standard[idx],
         }
         run_worker_opts(task, opts)
     }
@@ -321,7 +356,7 @@ pub fn run_swarm(
     let summary_warnings: Vec<str> = []
 
     for rm in resolved_models {
-        push_unique_str(mut summary_models, rm)
+        push_unique_canonical_model(mut summary_models, rm)
     }
     for r in results {
         if r.status == "done" {
@@ -330,9 +365,9 @@ pub fn run_swarm(
             failed += 1u64
         }
         total_usage = usage_add(total_usage, r.usage)
-        push_unique_str(mut summary_models, r.requested_model)
+        push_unique_canonical_model(mut summary_models, r.requested_model)
         for om in r.observed_models {
-            push_unique_str(mut summary_models, om)
+            push_unique_canonical_model(mut summary_models, om)
         }
     }
 

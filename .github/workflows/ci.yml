@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-test-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure clang is installed
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install Blood v0.0.28
+        run: |
+          set -euo pipefail
+          ver=0.0.28
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          mkdir -p "$HOME/.local/blood" "$HOME/.local/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          ln -sf "$HOME/.local/blood/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and lint
+        run: |
+          blood check
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+          blood lint
+
+      - name: Build release binary
+        run: |
+          BLOOD_CPU=generic blood build --release -o dist/fw-swarm
+          ./dist/fw-swarm --version
+          ./dist/fw-swarm --help >/dev/null

@@ -6,21 +6,23 @@ priv fn usage_text() -> str {
 
     Usage:
       fw-swarm --help
+      fw-swarm --version
       fw-swarm check-proxy [--base-url URL]
       fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]
       fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]
-      fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
-      fw-swarm run --spec FILE [--model ID] [--speed TIER] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
-      fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+      fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--fallback-standard] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+      fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+      fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--fallback-standard] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
       fw-swarm status --run RUN_ID [--state-dir DIR]
       fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]
       fw-swarm apply --run RUN_ID --worker NAME [--dry-run] [--state-dir DIR]
       fw-swarm cleanup --run RUN_ID [--worker NAME] [--keep-branch] [--dry-run] [--purge-state] [--state-dir DIR]
 
-    Auth:
+    Auth & State:
       In Antigravity Remote Agents, leave FIREWORKS_API_KEY unset so the
       Network Secrets egress proxy injects Authorization: Bearer <secret>
       on requests to api.fireworks.ai. For local runs, export FIREWORKS_API_KEY.
+      Default state dir: FW_SWARM_STATE_DIR, else $$XDG_STATE_HOME/fw-swarm, else .fw-swarm.
     """
 }
 
@@ -29,9 +31,9 @@ priv fn subcommand_usage(sub: str) -> str {
         "check-proxy" => "Usage: fw-swarm check-proxy [--base-url URL]",
         "models" => "Usage: fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]",
         "resolve-model" => "Usage: fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]",
-        "spawn" => "Usage: fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
-        "run" => "Usage: fw-swarm run --spec FILE [--model ID] [--speed TIER] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
-        "steer" => "Usage: fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
+        "spawn" => "Usage: fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--fallback-standard] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
+        "run" => "Usage: fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
+        "steer" => "Usage: fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--fallback-standard] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
         "status" => "Usage: fw-swarm status --run RUN_ID [--state-dir DIR]",
         "diff" => "Usage: fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]",
         "apply" => "Usage: fw-swarm apply --run RUN_ID --worker NAME [--dry-run] [--state-dir DIR]",
@@ -230,6 +232,7 @@ priv fn parse_resolve_model_args(args: [str]) -> Option<ResolveModelArgs> fails 
 
 priv fn cmd_resolve_model(
     args: [str],
+    default_state_dir: str,
 ) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let parsed = try { parse_resolve_model_args(args)? } catch {
         e => { return fail_cli(e) }
@@ -246,7 +249,7 @@ priv fn cmd_resolve_model(
         cfg.family.trim()
     }
     let ttl_sec = if !cfg.state_dir.trim().is_empty() { 60u64 } else { 0u64 }
-    let eff_state = if !cfg.state_dir.trim().is_empty() { cfg.state_dir.trim() } else { DEFAULT_STATE_DIR.clone() }
+    let eff_state = if !cfg.state_dir.trim().is_empty() { cfg.state_dir.trim() } else { default_state_dir.clone() }
     let res = if cfg.speed.trim().is_empty() && !cfg.list_speeds && cfg.state_dir.trim().is_empty() && needs_model_catalog(raw_spec, "") {
         try { fetch_and_resolve_spec(cfg.base_url, raw_spec, cfg.timeout_sec)? } catch {
             e => { return fail_cli(e) }
@@ -290,10 +293,11 @@ priv struct SpawnArgs {
     pub timeout_sec: u64 = DEFAULT_TIMEOUT_SEC
     pub max_tokens: u64 = 0u64
     pub temperature: f64 = -1.0f64
-    pub state_dir: str = DEFAULT_STATE_DIR
+    pub state_dir: str = ""
     pub base_url: str = DEFAULT_BASE_URL
     pub progress: bool = false
     pub json_events: bool = false
+    pub fallback_standard: bool = false
 }
 
 priv fn parse_spawn_args(args: [str]) -> Option<SpawnArgs> fails { SwarmError } {
@@ -320,6 +324,7 @@ priv fn parse_spawn_args(args: [str]) -> Option<SpawnArgs> fails { SwarmError } 
             "--temperature" => { out.temperature = next_f64_flag(args, mut i, "--temperature")? },
             "--progress" => { out.progress = true; i += 1u64 },
             "--json-events" => { out.json_events = true; i += 1u64 },
+            "--fallback-standard" => { out.fallback_standard = true; i += 1u64 },
             other => { fail swarm_err(ERR_BAD_ARGS, "unknown flag: ${other}") },
         }
     }
@@ -332,6 +337,7 @@ priv fn parse_spawn_args(args: [str]) -> Option<SpawnArgs> fails { SwarmError } 
 
 priv fn cmd_spawn(
     args: [str],
+    default_state_dir: str,
 ) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let parsed = try { parse_spawn_args(args)? } catch {
         e => { return fail_cli(e) }
@@ -345,7 +351,7 @@ priv fn cmd_spawn(
     } else {
         sanitize_id(cfg.run_id.trim())
     }
-    let eff_state = if cfg.state_dir.trim().is_empty() { DEFAULT_STATE_DIR.clone() } else { cfg.state_dir.trim() }
+    let eff_state = if cfg.state_dir.trim().is_empty() { default_state_dir.clone() } else { cfg.state_dir.trim() }
     let norm_url = normalize_base_url(cfg.base_url)
 
     let models_json = if needs_model_catalog(cfg.model, cfg.speed) {
@@ -357,6 +363,13 @@ priv fn cmd_spawn(
     }
     let resolved = try { resolve_model_with_speed(models_json, cfg.model, cfg.speed)? } catch {
         e => { return fail_cli(e) }
+    }
+    let fb_cands = resolved.candidates
+    if cfg.fallback_standard {
+        match resolve_standard_fallback_model(models_json, resolved.model) {
+            .Some(std_id) => { push_unique_str(mut fb_cands, std_id) },
+            .None => (),
+        }
     }
 
     let task = TaskSpec {
@@ -371,13 +384,14 @@ priv fn cmd_spawn(
         base_ref: cfg.base_ref.clone(),
         max_tokens: cfg.max_tokens,
         temperature: cfg.temperature,
+        fallback_standard: cfg.fallback_standard,
     }
     let opts = WorkerRunOpts {
         run_id: eff_run,
         base_url: norm_url,
         default_model: resolved.model,
         default_speed: resolved.speed,
-        fallback_models: resolved.candidates,
+        fallback_models: fb_cands,
         default_max_turns: cfg.max_turns,
         default_timeout_sec: cfg.timeout_sec,
         default_max_tokens: if cfg.max_tokens > 0u64 { cfg.max_tokens } else { DEFAULT_MAX_TOKENS },
@@ -386,6 +400,7 @@ priv fn cmd_spawn(
         state_dir: eff_state,
         progress: cfg.progress,
         json_events: cfg.json_events,
+        fallback_standard: cfg.fallback_standard,
     }
     let res = run_worker_opts(task, opts)
     print_json(std.json.encode(res))
@@ -417,6 +432,7 @@ priv fn parse_run_args(args: [str]) -> Option<RunCmdArgs> fails { SwarmError } {
             "--max-wall-sec" => { out.overrides.max_wall_sec = next_u64_flag(args, mut i, "--max-wall-sec")? },
             "--progress" => { out.overrides.progress = true; i += 1u64 },
             "--json-events" => { out.overrides.json_events = true; i += 1u64 },
+            "--fallback-standard" => { out.overrides.fallback_standard = true; i += 1u64 },
             other => { fail swarm_err(ERR_BAD_ARGS, "unknown flag: ${other}") },
         }
     }
@@ -428,6 +444,7 @@ priv fn parse_run_args(args: [str]) -> Option<RunCmdArgs> fails { SwarmError } {
 
 priv fn cmd_run(
     args: [str],
+    default_state_dir: str,
 ) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let parsed = try { parse_run_args(args)? } catch {
         e => { return fail_cli(e) }
@@ -450,7 +467,11 @@ priv fn cmd_run(
             return 2u8
         }
     }
-    let summary = try { run_swarm(spec, cfg.overrides)? } catch {
+    let ov = cfg.overrides
+    if ov.state_dir.trim().is_empty() && default_state_dir != DEFAULT_STATE_DIR && spec.state_dir.trim() == DEFAULT_STATE_DIR {
+        ov.state_dir = default_state_dir.clone()
+    }
+    let summary = try { run_swarm(spec, ov)? } catch {
         e => { return fail_cli(e) }
     }
     print_json(std.json.encode(summary))
@@ -465,10 +486,11 @@ priv struct SteerArgs {
     pub speed: str = ""
     pub max_turns: u64 = 0u64
     pub timeout_sec: u64 = 0u64
-    pub state_dir: str = DEFAULT_STATE_DIR
+    pub state_dir: str = ""
     pub base_url: str = ""
     pub progress: bool = false
     pub json_events: bool = false
+    pub fallback_standard: bool = false
 }
 
 priv fn parse_steer_args(args: [str]) -> Option<SteerArgs> fails { SwarmError } {
@@ -490,6 +512,7 @@ priv fn parse_steer_args(args: [str]) -> Option<SteerArgs> fails { SwarmError } 
             "--timeout-sec" => { out.timeout_sec = next_u64_flag(args, mut i, "--timeout-sec")? },
             "--progress" => { out.progress = true; i += 1u64 },
             "--json-events" => { out.json_events = true; i += 1u64 },
+            "--fallback-standard" => { out.fallback_standard = true; i += 1u64 },
             other => { fail swarm_err(ERR_BAD_ARGS, "unknown flag: ${other}") },
         }
     }
@@ -501,6 +524,7 @@ priv fn parse_steer_args(args: [str]) -> Option<SteerArgs> fails { SwarmError } 
 
 priv fn cmd_steer(
     args: [str],
+    default_state_dir: str,
 ) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let parsed = try { parse_steer_args(args)? } catch {
         e => { return fail_cli(e) }
@@ -509,6 +533,7 @@ priv fn cmd_steer(
         .None => { write_stdout_line(subcommand_usage("steer")); return 0u8 },
         .Some(c) => c,
     }
+    let eff_state = if cfg.state_dir.trim().is_empty() { default_state_dir.clone() } else { cfg.state_dir.trim() }
     let opts = SteerOpts {
         run_id: sanitize_id(cfg.run_id.trim()),
         worker_name: cfg.worker_name,
@@ -517,10 +542,11 @@ priv fn cmd_steer(
         speed_override: cfg.speed,
         max_turns: cfg.max_turns,
         timeout_sec: cfg.timeout_sec,
-        state_dir: cfg.state_dir,
+        state_dir: eff_state,
         base_url_override: cfg.base_url,
         progress: cfg.progress,
         json_events: cfg.json_events,
+        fallback_standard: cfg.fallback_standard,
     }
     let res = try { steer_worker_opts(opts)? } catch {
         e => { return fail_cli(e) }
@@ -531,7 +557,7 @@ priv fn cmd_steer(
 
 priv struct StatusArgs {
     pub run_id: str = ""
-    pub state_dir: str = DEFAULT_STATE_DIR
+    pub state_dir: str = ""
 }
 
 priv fn parse_status_args(args: [str]) -> Option<StatusArgs> fails { SwarmError } {
@@ -553,7 +579,7 @@ priv fn parse_status_args(args: [str]) -> Option<StatusArgs> fails { SwarmError 
     .Some(out)
 }
 
-priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_status(args: [str], default_state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let parsed = try { parse_status_args(args)? } catch {
         e => { return fail_cli(e) }
     }
@@ -561,7 +587,8 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .None => { write_stdout_line(subcommand_usage("status")); return 0u8 },
         .Some(c) => c,
     }
-    let report = try { load_status(cfg.state_dir, sanitize_id(cfg.run_id.trim()))? } catch {
+    let eff_state = if cfg.state_dir.trim().is_empty() { default_state_dir.clone() } else { cfg.state_dir.trim() }
+    let report = try { load_status(eff_state, sanitize_id(cfg.run_id.trim()))? } catch {
         e => { return fail_cli(e) }
     }
     print_json(std.json.encode(report))
@@ -571,7 +598,7 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 priv struct DiffArgs {
     pub run_id: str = ""
     pub worker_name: str = ""
-    pub state_dir: str = DEFAULT_STATE_DIR
+    pub state_dir: str = ""
 }
 
 priv fn parse_diff_args(args: [str]) -> Option<DiffArgs> fails { SwarmError } {
@@ -594,7 +621,7 @@ priv fn parse_diff_args(args: [str]) -> Option<DiffArgs> fails { SwarmError } {
     .Some(out)
 }
 
-priv fn cmd_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_diff(args: [str], default_state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let parsed = try { parse_diff_args(args)? } catch {
         e => { return fail_cli(e) }
     }
@@ -602,7 +629,8 @@ priv fn cmd_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys
         .None => { write_stdout_line(subcommand_usage("diff")); return 0u8 },
         .Some(c) => c,
     }
-    let report = try { load_diff(cfg.state_dir, sanitize_id(cfg.run_id.trim()), cfg.worker_name)? } catch {
+    let eff_state = if cfg.state_dir.trim().is_empty() { default_state_dir.clone() } else { cfg.state_dir.trim() }
+    let report = try { load_diff(eff_state, sanitize_id(cfg.run_id.trim()), cfg.worker_name)? } catch {
         e => { return fail_cli(e) }
     }
     print_json(std.json.encode(report))
@@ -613,7 +641,7 @@ priv struct ApplyArgs {
     pub run_id: str = ""
     pub worker_name: str = ""
     pub dry_run: bool = false
-    pub state_dir: str = DEFAULT_STATE_DIR
+    pub state_dir: str = ""
 }
 
 priv fn parse_apply_args(args: [str]) -> Option<ApplyArgs> fails { SwarmError } {
@@ -637,7 +665,7 @@ priv fn parse_apply_args(args: [str]) -> Option<ApplyArgs> fails { SwarmError } 
     .Some(out)
 }
 
-priv fn cmd_apply(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_apply(args: [str], default_state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let parsed = try { parse_apply_args(args)? } catch {
         e => { return fail_cli(e) }
     }
@@ -645,7 +673,8 @@ priv fn cmd_apply(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         .None => { write_stdout_line(subcommand_usage("apply")); return 0u8 },
         .Some(c) => c,
     }
-    let report = try { apply_worker(cfg.state_dir, sanitize_id(cfg.run_id.trim()), cfg.worker_name, cfg.dry_run)? } catch {
+    let eff_state = if cfg.state_dir.trim().is_empty() { default_state_dir.clone() } else { cfg.state_dir.trim() }
+    let report = try { apply_worker(eff_state, sanitize_id(cfg.run_id.trim()), cfg.worker_name, cfg.dry_run)? } catch {
         e => { return fail_cli(e) }
     }
     print_json(std.json.encode(report))
@@ -655,7 +684,7 @@ priv fn cmd_apply(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
 priv struct CleanupArgs {
     pub run_id: str = ""
     pub worker_name: str = ""
-    pub state_dir: str = DEFAULT_STATE_DIR
+    pub state_dir: str = ""
     pub keep_branch: bool = false
     pub dry_run: bool = false
     pub purge_state: bool = false
@@ -684,7 +713,7 @@ priv fn parse_cleanup_args(args: [str]) -> Option<CleanupArgs> fails { SwarmErro
     .Some(out)
 }
 
-priv fn cmd_cleanup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_cleanup(args: [str], default_state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let parsed = try { parse_cleanup_args(args)? } catch {
         e => { return fail_cli(e) }
     }
@@ -693,12 +722,13 @@ priv fn cmd_cleanup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.
         .Some(c) => c,
     }
     let norm_run = sanitize_id(cfg.run_id.trim())
+    let eff_state = if cfg.state_dir.trim().is_empty() { default_state_dir.clone() } else { cfg.state_dir.trim() }
     let report = try {
         if !cfg.keep_branch && !cfg.dry_run && !cfg.purge_state {
-            cleanup_run(cfg.state_dir, norm_run, cfg.worker_name)?
+            cleanup_run(eff_state, norm_run, cfg.worker_name)?
         } else {
             cleanup_run_opts(CleanupOpts {
-                state_dir: cfg.state_dir,
+                state_dir: eff_state,
                 run_id: norm_run,
                 only_worker: cfg.worker_name,
                 keep_branch: cfg.keep_branch,
@@ -713,10 +743,16 @@ priv fn cmd_cleanup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     if report.errors.is_empty() { 0u8 } else { 1u8 }
 }
 
-pub fn dispatch_cli(
+pub fn dispatch_cli_with_state_dir(
     args: [str],
     api_key: str,
+    default_state_dir: str,
 ) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let eff_default = if default_state_dir.trim().is_empty() {
+        DEFAULT_STATE_DIR.clone()
+    } else {
+        default_state_dir.trim()
+    }
     if args.len() == 0u64 {
         write_stdout_line(usage_text())
         return 2u8
@@ -726,32 +762,50 @@ pub fn dispatch_cli(
             write_stdout_line(usage_text())
             0u8
         },
+        "--version" | "-V" | "version" => {
+            write_stdout_line("fw-swarm ${FW_SWARM_VERSION}")
+            0u8
+        },
         "check-proxy" => cmd_check_proxy(args, api_key),
         "models" => cmd_models(args),
-        "resolve-model" => cmd_resolve_model(args),
-        "spawn" => cmd_spawn(args),
-        "run" => cmd_run(args),
-        "steer" => cmd_steer(args),
-        "status" => cmd_status(args),
-        "diff" => cmd_diff(args),
-        "apply" => cmd_apply(args),
-        "cleanup" => cmd_cleanup(args),
+        "resolve-model" => cmd_resolve_model(args, eff_default),
+        "spawn" => cmd_spawn(args, eff_default),
+        "run" => cmd_run(args, eff_default),
+        "steer" => cmd_steer(args, eff_default),
+        "status" => cmd_status(args, eff_default),
+        "diff" => cmd_diff(args, eff_default),
+        "apply" => cmd_apply(args, eff_default),
+        "cleanup" => cmd_cleanup(args, eff_default),
         other => {
             print_err_json(swarm_err(ERR_BAD_ARGS, "unknown command: ${other}"))
-            write_stdout_line(usage_text())
+            std.sys.Stdio.eprintln(usage_text())
             2u8
         },
     }
 }
 
+pub fn dispatch_cli(
+    args: [str],
+    api_key: str,
+) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    dispatch_cli_with_state_dir(args, api_key, DEFAULT_STATE_DIR)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        // Read FIREWORKS_API_KEY once on the main thread (Env is not shareable across task threads).
+        // Read env vars once on the main thread (Env is not shareable across task threads).
         let api_key = std.sys.Env.var("FIREWORKS_API_KEY") ?? ""
+        let fw_state_dir = std.sys.Env.var("FW_SWARM_STATE_DIR") ?? ""
+        let xdg_state_home = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+        let default_state_dir = default_state_dir_from_env(fw_state_dir, xdg_state_home)
         let proxy_key = api_key.clone()
         provide { CurlFireworksApiWithKey(move api_key) } {
-            dispatch_cli(args, proxy_key)
+            if default_state_dir == DEFAULT_STATE_DIR {
+                dispatch_cli(args, proxy_key)
+            } else {
+                dispatch_cli_with_state_dir(args, proxy_key, default_state_dir)
+            }
         }
     }
 }

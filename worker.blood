@@ -938,6 +938,7 @@ priv struct LoopConfig {
     pub progress: bool
     pub json_events: bool
     pub start_ns: u64
+    pub fallback_standard: bool = false
 }
 
 priv fn format_start_event(json_events: bool, meta: WorkerMeta, active_model: str) -> str {
@@ -1178,14 +1179,28 @@ priv fn run_agent_loop_core(
             emit_line(format_compacted_event(cfg.json_events, meta, turns_done + 1u64, before_b, after_b))
         }
 
-        let (chosen_model, resp) = call_chat_with_failover(
-            meta.base_url,
-            candidates,
-            |m| build_chat_request_opts(m, messages, tools_json, eff_max_tokens, cfg.temperature),
-            eff_timeout,
-            3u64,
-            deadline_ns,
-        )
+        let (chosen_model, resp) = if cfg.fallback_standard {
+            call_chat_with_failover_policy(
+                meta.base_url,
+                candidates,
+                |m| build_chat_request_opts(m, messages, tools_json, eff_max_tokens, cfg.temperature),
+                FailoverPolicy {
+                    timeout_sec: eff_timeout,
+                    max_retries: 3u64,
+                    deadline_ns,
+                    failover_on_403: true,
+                },
+            )
+        } else {
+            call_chat_with_failover(
+                meta.base_url,
+                candidates,
+                |m| build_chat_request_opts(m, messages, tools_json, eff_max_tokens, cfg.temperature),
+                eff_timeout,
+                3u64,
+                deadline_ns,
+            )
+        }
         if !chosen_model.is_empty() && chosen_model != active_model {
             let prev_model = active_model.clone()
             active_model = chosen_model.clone()
@@ -1399,7 +1414,7 @@ priv fn prepare_worker_start(
     task: TaskSpec,
     opts: WorkerRunOpts,
     start_ns: u64,
-) -> Result<(WorkerMeta, Vec<str>, LoopConfig), WorkerResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(WorkerMeta, Vec<str>, Vec<str>, LoopConfig), WorkerResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let model = if !task.model.trim().is_empty() { task.model.trim() } else { opts.default_model.trim() }
     let norm_mode = try { validate_worker_mode(task.mode)? } catch {
         e => {
@@ -1470,9 +1485,29 @@ priv fn prepare_worker_start(
     let eff_state = if opts.state_dir.trim().is_empty() { DEFAULT_STATE_DIR.clone() } else { opts.state_dir.trim() }
     let norm_url = normalize_base_url(opts.base_url)
 
+    let initial_warnings: Vec<str> = []
     let workspace = abs_repo.clone()
     let branch = ""
     if norm_mode == "worktree" {
+        let f = std.path.PathFlavor.Posix
+        let abs_state = if std.path.is_abs_in(f, eff_state) {
+            std.path.normalize_in(f, eff_state)
+        } else {
+            std.path.normalize_in(f, std.path.join_in(f, abs_repo, eff_state))
+        }
+        if std.path.is_under_in(f, abs_state, abs_repo) {
+            let ig_res = try { run_git(abs_repo, ["check-ignore", "-q", abs_state.clone()])? }
+            match ig_res {
+                .Ok(out) => {
+                    if !exit_ok(out.status) {
+                        initial_warnings.push(
+                            "state dir '${eff_state}' is inside repo and not gitignored; set FW_SWARM_STATE_DIR, XDG_STATE_HOME, or --state-dir to keep the repo clean",
+                        )
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
         let wt = try {
             create_worktree_req(WorktreeRequest {
                 repo: abs_repo.clone(),
@@ -1495,6 +1530,15 @@ priv fn prepare_worker_start(
         }
         workspace = wt.0
         branch = wt.1
+    }
+
+    let eff_fallback_standard = opts.fallback_standard || task.fallback_standard
+    let fallback_models = opts.fallback_models.clone()
+    if eff_fallback_standard {
+        match resolve_standard_fallback_model("", model) {
+            .Some(std_id) => { push_unique_str(mut fallback_models, std_id) },
+            .None => (),
+        }
     }
 
     let meta = WorkerMeta {
@@ -1524,12 +1568,13 @@ priv fn prepare_worker_start(
         temperature: eff_temperature,
         max_tokens_budget: opts.max_tokens_budget,
         max_wall_sec: opts.max_wall_sec,
-        fallback_models: opts.fallback_models.clone(),
+        fallback_models,
         progress: opts.progress,
         json_events: opts.json_events,
         start_ns,
+        fallback_standard: eff_fallback_standard,
     }
-    .Ok((meta, messages, cfg))
+    .Ok((meta, messages, initial_warnings, cfg))
 }
 
 pub fn run_worker_opts(
@@ -1539,14 +1584,14 @@ pub fn run_worker_opts(
     let start_ns = std.sys.Clock.now()
     match prepare_worker_start(task, opts, start_ns) {
         .Err(err_res) => err_res,
-        .Ok((meta, messages, cfg)) => {
+        .Ok((meta, messages, initial_warnings, cfg)) => {
             run_agent_loop_core(
                 move meta,
                 move messages,
                 [],
                 UsageSummary {},
                 [],
-                [],
+                move initial_warnings,
                 cfg,
                 |tcs, mode, ws, sdir| exec_ro_batch_parallel(tcs, mode, ws, sdir),
                 |line| std.sys.Stdio.eprintln(line),
@@ -1614,6 +1659,7 @@ priv fn prepare_steer(
     meta.timeout_sec = eff_timeout
 
     let fallback_models: Vec<str> = []
+    let models_json_used = ""
     let model_ov = opts.model_override.trim()
     let speed_ov = opts.speed_override.trim()
     if !model_ov.is_empty() && !speed_ov.is_empty() {
@@ -1622,18 +1668,32 @@ priv fn prepare_steer(
         meta.model = resolved.model
         meta.speed = resolved.speed
         fallback_models = resolved.candidates
+        models_json_used = models_json
     } else if !speed_ov.is_empty() {
         let models_json = fetch_models_cached(meta.base_url, eff_state, eff_timeout, 60u64)?
         let resolved = switch_model_speed(models_json, meta.model, speed_ov)?
         meta.model = resolved.model
         meta.speed = resolved.speed
         fallback_models = resolved.candidates
+        models_json_used = models_json
     } else if !model_ov.is_empty() {
-        let models_json = fetch_models_cached(meta.base_url, eff_state, eff_timeout, 60u64)?
+        let models_json = if needs_model_catalog(model_ov, "") {
+            fetch_models_cached(meta.base_url, eff_state, eff_timeout, 60u64)?
+        } else {
+            ""
+        }
         let resolved = resolve_model_with_speed(models_json, model_ov, "")?
         meta.model = resolved.model
         meta.speed = resolved.speed
         fallback_models = resolved.candidates
+        models_json_used = models_json
+    }
+
+    if opts.fallback_standard {
+        match resolve_standard_fallback_model(models_json_used, meta.model) {
+            .Some(std_id) => { push_unique_str(mut fallback_models, std_id) },
+            .None => (),
+        }
     }
 
     let msgs_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "messages.json")) catch {
@@ -1693,6 +1753,7 @@ priv fn prepare_steer(
         progress: opts.progress,
         json_events: opts.json_events,
         start_ns,
+        fallback_standard: opts.fallback_standard,
     }
     PreparedSteer {
         meta,

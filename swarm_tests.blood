@@ -638,3 +638,64 @@ test "cleanup_run_opts supports dry-run, keep-branch, idempotency, unknown worke
         assert !(std.sys.Fs.exists(run_dir)?)
     }
 }
+
+priv layer CanonicalDedupMockApi(): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse {
+            status: 200u16,
+            body: "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"supports_tools\":true},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast\",\"supports_tools\":true},{\"id\":\"firerouter/auto\",\"supports_tools\":true}]}",
+            error: "",
+        }
+    }
+
+    fn chat_completions(_base_url: str, body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let req_model = (std.json.Cursor.new(body_json).opt_str("model") catch { std.json.Bad { .. } => .None }) ?? ""
+        let ret_model = if req_model.contains("ultrafast") {
+            "deepseek-v4p1-flash-1214-ultrafast"
+        } else if req_model == "firerouter/auto" {
+            "glm-5p3-flash"
+        } else {
+            "deepseek-v4p1-flash-1214"
+        }
+        let body = "{\"model\":\"${ret_model}\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}"
+        HttpResponse { status: 200u16, body, error: "" }
+    }
+}
+
+test "run_swarm deduplicates RunSummary.models canonically while preserving distinct auto targets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CanonicalDedupMockApi } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-canon-")?
+        defer dir.close_quiet()
+        let spec = SwarmSpec {
+            run_id: "canon-run",
+            state_dir: dir.join("state")?,
+            tasks: [
+                TaskSpec {
+                    name: "ultra",
+                    brief: "check",
+                    repo: dir.path(),
+                    mode: "read-only",
+                    model: "deepseek-flash",
+                    speed: "ultrafast",
+                },
+                TaskSpec {
+                    name: "auto-w",
+                    brief: "check auto",
+                    repo: dir.path(),
+                    mode: "read-only",
+                    model: "firerouter/auto",
+                },
+            ],
+        }
+        let sum = run_swarm(spec, SwarmOverrides {})?
+        assert sum.succeeded == 2u64
+        // Ultrafast full router + returned short name collapse into one full qualified entry;
+        // firerouter/auto + distinct observed glm-5p3-flash both stay present.
+        assert sum.models.len() == 3u64
+        assert sum.models.contains("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast")
+        assert !sum.models.contains("deepseek-v4p1-flash-1214-ultrafast")
+        assert sum.models.contains("firerouter/auto")
+        assert sum.models.contains("glm-5p3-flash")
+    }
+}
+

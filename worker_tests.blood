@@ -896,3 +896,135 @@ test "model_mismatch true on unrelated model, human progress on stderr, combined
     }
 }
 
+priv struct CountListModelsState {
+    pub list_calls: u64
+    pub chat_models: Vec<str>
+}
+
+priv layer CountListModels403Api(move state: std.sync.Shared<std.sync.Mutex<CountListModelsState>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        std.sync.Shared.with_mutex(state) { st =>
+            st.list_calls += 1u64
+        }
+        HttpResponse {
+            status: 200u16,
+            body: "{\"data\":[{\"id\":\"accounts/fireworks/models/glm-5p3-flash\",\"supports_tools\":true}]}",
+            error: "",
+        }
+    }
+
+    fn chat_completions(_base_url: str, body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let req_model = (std.json.Cursor.new(body_json).opt_str("model") catch { std.json.Bad { .. } => .None }) ?? ""
+        std.sync.Shared.with_mutex(state) { st =>
+            st.chat_models.push(req_model.clone())
+        }
+        if req_model.contains("-spot") {
+            HttpResponse { status: 403u16, body: "{\"error\":{\"message\":\"permission_denied\"}}", error: "" }
+        } else {
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"glm-5p3-flash\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"recovered\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}",
+                error: "",
+            }
+        }
+    }
+}
+
+test "steer_worker_opts skips /models fetch for literal --model override without --speed" {
+    let st = std.sync.Shared.new_mutex(CountListModelsState { list_calls: 0u64, chat_models: [] })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host, std.tasks.PoolTasks, CountListModels403Api(move st_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-steer-lit-")?
+        defer dir.close_quiet()
+        let state_dir = dir.join("state")?
+        let initial = run_worker_opts(
+            TaskSpec {
+                name: "w1",
+                brief: "hi",
+                repo: dir.path(),
+                mode: "read-only",
+                model: "accounts/fireworks/models/glm-5p3-flash",
+            },
+            WorkerRunOpts {
+                run_id: "lit-run",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "accounts/fireworks/models/glm-5p3-flash",
+                state_dir: state_dir.clone(),
+            },
+        )
+        assert initial.status == "done"
+
+        let steered = steer_worker_opts(SteerOpts {
+            run_id: "lit-run",
+            worker_name: "w1",
+            message: "switch literal",
+            model_override: "accounts/fireworks/models/kimi-k3p1-pro",
+            state_dir: state_dir.clone(),
+        })?
+        assert steered.status == "done"
+        assert steered.requested_model == "accounts/fireworks/models/kimi-k3p1-pro"
+    }
+    let list_calls = std.sync.Shared.with_mutex(st) { s => s.list_calls }
+    assert list_calls == 0u64
+}
+
+test "run_worker_opts fallback_standard recovers from HTTP 403 on spot router" {
+    let st1 = std.sync.Shared.new_mutex(CountListModelsState { list_calls: 0u64, chat_models: [] })
+    let st1_layer = st1.share()
+    defer std.sync.Shared.release_mutex(move st1)
+    provide { std.sys.Host, std.tasks.PoolTasks, CountListModels403Api(move st1_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-fb403-off-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec {
+                name: "spot1",
+                brief: "go",
+                repo: dir.path(),
+                mode: "read-only",
+                model: "accounts/fireworks/routers/glm-5p3-flash-spot",
+            },
+            WorkerRunOpts {
+                run_id: "r-403-off",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "accounts/fireworks/routers/glm-5p3-flash-spot",
+                state_dir: dir.join("state")?,
+                fallback_standard: false,
+            },
+        )
+        assert res.status == "error"
+        assert res.error.contains("HTTP 403")
+    }
+
+    let st2 = std.sync.Shared.new_mutex(CountListModelsState { list_calls: 0u64, chat_models: [] })
+    let st2_layer = st2.share()
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { std.sys.Host, std.tasks.PoolTasks, CountListModels403Api(move st2_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-fb403-on-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec {
+                name: "spot2",
+                brief: "go",
+                repo: dir.path(),
+                mode: "read-only",
+                model: "accounts/fireworks/routers/glm-5p3-flash-spot",
+                fallback_standard: true,
+            },
+            WorkerRunOpts {
+                run_id: "r-403-on",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "accounts/fireworks/routers/glm-5p3-flash-spot",
+                state_dir: dir.join("state")?,
+                fallback_standard: true,
+            },
+        )
+        assert res.status == "done"
+        assert res.requested_model == "accounts/fireworks/models/glm-5p3-flash"
+        assert !res.model_mismatch
+        let warns = std.text.join(res.warnings, "\n")
+        assert warns.contains("model failover:")
+    }
+}
+
+

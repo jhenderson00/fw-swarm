@@ -1323,3 +1323,77 @@ test "parse_curl_output parses Retry-After header and call_chat_with_retry_budge
     assert std.sync.Shared.with_mutex(c2) { c => c } == 1u64
 }
 
+priv layer ForbiddenSpotMockApi(move calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse { status: 200u16, body: "{\"data\":[]}", error: "" }
+    }
+
+    fn chat_completions(_base_url: str, body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let req_model = (std.json.Cursor.new(body_json).opt_str("model") catch { std.json.Bad { .. } => .None }) ?? ""
+        std.sync.Shared.with_mutex(calls) { list =>
+            list.push(req_model.clone())
+        }
+        if req_model.contains("-spot") {
+            HttpResponse { status: 403u16, body: "{\"error\":{\"message\":\"permission_denied\"}}", error: "" }
+        } else {
+            HttpResponse { status: 200u16, body: "{\"ok\":true}", error: "" }
+        }
+    }
+}
+
+test "resolve_standard_fallback_model maps routers to standard model and ignores standard/auto" {
+    let catalog = "{\"data\":[{\"id\":\"accounts/fireworks/models/glm-5p3-flash\",\"supports_tools\":true},{\"id\":\"accounts/fireworks/routers/glm-5p3-flash-spot\",\"supports_tools\":true}]}"
+    let fb1 = resolve_standard_fallback_model(catalog, "accounts/fireworks/routers/glm-5p3-flash-spot")
+    assert fb1 == .Some("accounts/fireworks/models/glm-5p3-flash")
+
+    let fb2 = resolve_standard_fallback_model("", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast")
+    assert fb2 == .Some("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+
+    let fb_std = resolve_standard_fallback_model(catalog, "accounts/fireworks/models/glm-5p3-flash")
+    assert fb_std.is_none()
+
+    let fb_auto = resolve_standard_fallback_model(catalog, "firerouter/auto")
+    assert fb_auto.is_none()
+}
+
+test "call_chat_with_failover_policy stops on 403 by default and fails over when failover_on_403 is true" {
+    let c1 = std.sync.Shared.new_mutex([])
+    let c1_layer = c1.share()
+    defer std.sync.Shared.release_mutex(move c1)
+    let cands: Vec<str> = [
+        "accounts/fireworks/routers/glm-5p3-flash-spot",
+        "accounts/fireworks/models/glm-5p3-flash",
+    ]
+    provide { std.sys.Clock.Fixed, ForbiddenSpotMockApi(move c1_layer) } {
+        let (chosen, resp) = call_chat_with_failover_policy(
+            DEFAULT_BASE_URL,
+            cands,
+            |m| "{\"model\":\"${m}\"}",
+            FailoverPolicy { timeout_sec: 30u64, max_retries: 2u64, deadline_ns: 0u64, failover_on_403: false },
+        )
+        assert chosen == "accounts/fireworks/routers/glm-5p3-flash-spot"
+        assert resp.status == 403u16
+    }
+    let seen1 = std.sync.Shared.with_mutex(c1) { list => list.clone() }
+    assert seen1.len() == 1u64
+
+    let c2 = std.sync.Shared.new_mutex([])
+    let c2_layer = c2.share()
+    defer std.sync.Shared.release_mutex(move c2)
+    provide { std.sys.Clock.Fixed, ForbiddenSpotMockApi(move c2_layer) } {
+        let (chosen, resp) = call_chat_with_failover_policy(
+            DEFAULT_BASE_URL,
+            cands,
+            |m| "{\"model\":\"${m}\"}",
+            FailoverPolicy { timeout_sec: 30u64, max_retries: 2u64, deadline_ns: 0u64, failover_on_403: true },
+        )
+        assert chosen == "accounts/fireworks/models/glm-5p3-flash"
+        assert resp.status == 200u16
+    }
+    let seen2 = std.sync.Shared.with_mutex(c2) { list => list.clone() }
+    assert seen2.len() == 2u64
+    assert seen2[0] == "accounts/fireworks/routers/glm-5p3-flash-spot"
+    assert seen2[1] == "accounts/fireworks/models/glm-5p3-flash"
+}
+
+

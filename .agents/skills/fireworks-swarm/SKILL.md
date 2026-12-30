@@ -45,7 +45,7 @@ Zero DeepSeek-only restriction — pick the best Fireworks model and speed tier 
 - **Family + speed specs:** Use `--spec <family>@<speed>`, `--model <family> --speed <tier>`, or per-task `"model"` and `"speed"` fields in a spec JSON (e.g. `deepseek-flash@ultrafast`, `kimi-k3p1-pro@ultrafast`, `glm-5p3-flash@standard`, `qwen4-max@standard`, `ember-1@spot`, or any literal `accounts/fireworks/models/...` / `accounts/fireworks/routers/...` ID).
 - **Speed tiers:** `standard`, `fast`, `ultrafast`, `flex`, `spot`, `flex-spot`, `us`, `us-spot`, `auto`, plus any future `-<tag>` router suffix.
 - **Capability filtering:** Symbolic queries automatically exclude `supports_tools: false` and non-agent artifacts (`embedding`, `reranker`, `gguf`, `base`, `vl`, `vision`).
-- **Spot entitlement note:** `spot` / `flex-spot` / `us-spot` routers may return HTTP `403 permission_denied` on accounts without spot entitlement; fall back to `standard` or `ultrafast` if that occurs.
+- **Spot entitlement note:** `spot` / `flex-spot` / `us-spot` routers may return HTTP `403 permission_denied` on accounts without spot entitlement; pass `--fallback-standard` (or `"fallback_standard": true` in spec JSON) to automatically fail over to the direct `standard` model.
 
 ## Splitting Work & Worker Tools
 
@@ -53,6 +53,7 @@ Zero DeepSeek-only restriction — pick the best Fireworks model and speed tier 
 - **`mode: "read-only"`** (research, audits, cross-checks): exposes `read_file` (with 1-based line numbers), `list_files`, `glob`, `grep`, and `finish`; executes consecutive read-only tool calls in parallel batches and refuses write/shell tools.
 - **`mode: "worktree"`** (code edits): creates an isolated `git worktree` and branch `fw-swarm/<run_id>/<worker_name>` (anchored at `--base-ref`, default `HEAD`) and adds `write_file`, `edit_file` (atomic, unique-match by default or `replace_all: true`), `multi_edit` (in-memory validated atomic multi-replacement), and `run_bash`.
 - `reasoning_content` is automatically stripped before persistence/replay to keep multi-turn token usage compact.
+- Default state dir: `$FW_SWARM_STATE_DIR`, else `$XDG_STATE_HOME/fw-swarm`, else `.fw-swarm` (worktree runs warn if an in-repo state dir is not gitignored).
 - Keep briefs self-contained: include scope, owned files, forbidden files, and what evidence/tests define "done".
 
 ## Running a Swarm
@@ -96,7 +97,7 @@ Execute the swarm (add `--progress` for live human status lines or `--json-event
 fw-swarm run --spec .fw-swarm/spec.json --progress
 ```
 
-CLI overrides available on `run`: `--model`, `--speed`, `--max-parallel`, `--max-turns`, `--timeout-sec`, `--max-total-tokens`, `--max-wall-sec`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
+CLI overrides available on `run`: `--model`, `--speed`, `--fallback-standard`, `--max-parallel`, `--max-turns`, `--timeout-sec`, `--max-total-tokens`, `--max-wall-sec`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
 
 For a single worker:
 
@@ -104,7 +105,7 @@ For a single worker:
 fw-swarm spawn --name investigator --mode read-only --repo . --model deepseek-flash --speed ultrafast --progress --brief "..."
 ```
 
-Additional `spawn` flags: `--run-id`, `--base-ref`, `--max-turns`, `--timeout-sec`, `--max-tokens`, `--temperature`, `--state-dir`, `--base-url`, `--json-events`.
+Additional `spawn` flags: `--run-id`, `--base-ref`, `--fallback-standard`, `--max-turns`, `--timeout-sec`, `--max-tokens`, `--temperature`, `--state-dir`, `--base-url`, `--json-events`.
 
 ## Verify, Steer, Apply, and Cleanup
 
@@ -119,7 +120,7 @@ Additional `spawn` flags: `--run-id`, `--base-ref`, `--max-turns`, `--timeout-se
    ```bash
    fw-swarm steer --run <run_id> --worker <name> --speed ultrafast --progress --message "Fix failing test Y in foo_test.ts:42 and re-run."
    ```
-   Supports `--model`, `--speed`, `--max-turns`, `--timeout-sec`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
+   Supports `--model`, `--speed`, `--fallback-standard`, `--max-turns`, `--timeout-sec`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
 4. **Dry-run and apply verified diffs (tracked + untracked files):**
    ```bash
    fw-swarm apply --run <run_id> --worker <name> --dry-run

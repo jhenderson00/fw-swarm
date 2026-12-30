@@ -442,6 +442,45 @@ pub fn is_model_not_found_response(resp: HttpResponse) -> bool {
     false
 }
 
+pub fn is_permission_denied_response(resp: HttpResponse) -> bool {
+    resp.status == 403u16
+}
+
+pub fn resolve_standard_fallback_model(models_json: str, primary_model: str) -> Option<str> {
+    let trimmed = primary_model.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let (base, speed) = extract_base_model_and_speed(trimmed)
+    if base.is_empty() || speed == "standard" || speed == "auto" {
+        return .None
+    }
+    if !models_json.trim().is_empty() {
+        match try { resolve_model_with_speed(models_json, base, "standard")? } {
+            .Ok(res) => {
+                if !res.model.is_empty() && res.model != trimmed {
+                    return .Some(res.model)
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let synth = "accounts/fireworks/models/${base}"
+    if synth != trimmed {
+        .Some(synth)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+pub struct FailoverPolicy {
+    pub timeout_sec: u64 = 120u64
+    pub max_retries: u64 = 3u64
+    pub deadline_ns: u64 = 0u64
+    pub failover_on_403: bool = false
+}
+
 priv fn retry_after_sec_to_ms(sec: u64) -> u64 {
     let max_sec = MAX_RETRY_AFTER_MS / 1000u64
     if sec >= max_sec {
@@ -557,15 +596,13 @@ pub fn call_chat_with_retry(
     call_chat_with_retry_budget(base_url, body_json, timeout_sec, max_retries, 0u64)
 }
 
-/// Try ordered candidate models with per-candidate retry on 429/5xx/transport errors
-/// and immediate failover on 404/400 `model_not_found`.
-pub fn call_chat_with_failover(
+/// Try ordered candidate models with per-candidate retry on 429/5xx/transport errors,
+/// immediate failover on 404/400 `model_not_found`, and optional failover on 403.
+pub fn call_chat_with_failover_policy(
     base_url: str,
     candidates: [str],
     build_body: |str| -> str,
-    timeout_sec: u64,
-    max_retries: u64,
-    deadline_ns: u64,
+    policy: FailoverPolicy,
 ) -> (str, HttpResponse) needs { FireworksApi, std.sys.Clock } {
     if candidates.len() == 0u64 {
         return ("", HttpResponse { status: 0u16, body: "", error: "no candidate models provided" })
@@ -577,26 +614,51 @@ pub fn call_chat_with_failover(
         if i >= n { break }
         let model = candidates[i]
         let body = build_body(model)
-        let resp = if deadline_ns == 0u64 {
-            call_chat_with_retry(base_url, body, timeout_sec, max_retries)
+        let resp = if policy.deadline_ns == 0u64 {
+            call_chat_with_retry(base_url, body, policy.timeout_sec, policy.max_retries)
         } else {
-            call_chat_with_retry_budget(base_url, body, timeout_sec, max_retries, deadline_ns)
+            call_chat_with_retry_budget(base_url, body, policy.timeout_sec, policy.max_retries, policy.deadline_ns)
         }
         if resp.error.is_empty() && resp.status >= 200u16 && resp.status < 300u16 {
             return (model.clone(), resp)
         }
         last_model = model.clone()
         last_resp = resp
-        let should_failover = is_model_not_found_response(last_resp) || is_retryable_response(last_resp)
+        let should_failover = is_model_not_found_response(last_resp)
+            || is_retryable_response(last_resp)
+            || (policy.failover_on_403 && is_permission_denied_response(last_resp))
         if !should_failover {
             return (last_model, last_resp)
         }
-        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+        if policy.deadline_ns > 0u64 && std.sys.Clock.now() >= policy.deadline_ns {
             return (last_model, last_resp)
         }
         continue(i + 1u64)
     }
     (last_model, last_resp)
+}
+
+/// Try ordered candidate models with per-candidate retry on 429/5xx/transport errors
+/// and immediate failover on 404/400 `model_not_found`.
+pub fn call_chat_with_failover(
+    base_url: str,
+    candidates: [str],
+    build_body: |str| -> str,
+    timeout_sec: u64,
+    max_retries: u64,
+    deadline_ns: u64,
+) -> (str, HttpResponse) needs { FireworksApi, std.sys.Clock } {
+    call_chat_with_failover_policy(
+        base_url,
+        candidates,
+        build_body,
+        FailoverPolicy {
+            timeout_sec,
+            max_retries,
+            deadline_ns,
+            failover_on_403: false,
+        },
+    )
 }
 
 // ============================================================================

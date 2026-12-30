@@ -391,3 +391,76 @@ test "dispatch_cli check-proxy returns structured JSON and exit 1 on unreachable
     }
     }
 }
+
+test "dispatch_cli --version prints 0.2.0 and unknown command emits strict JSON on stdout" {
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ver = dispatch_cli(["--version"], "")
+        assert rc_ver == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).trim() == "fw-swarm 0.2.0"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_bad = dispatch_cli(["bogus-cmd"], "")
+        assert rc_bad == 2u8
+        let env = std.json.decode<ErrorEnvelope>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert env.error.contains("unknown command: bogus-cmd")
+    }
+    }
+}
+
+test "default_state_dir_from_env and dispatch_cli_with_state_dir plus --fallback-standard parsing" {
+    assert default_state_dir_from_env("/custom/state", "/xdg/state") == "/custom/state"
+    assert default_state_dir_from_env("", "/xdg/state") == "/xdg/state/fw-swarm"
+    assert default_state_dir_from_env("   ", "") == ".fw-swarm"
+
+    let parsed_spawn = parse_spawn_args(["spawn", "--name", "a", "--brief", "b", "--fallback-standard"])?
+    match parsed_spawn {
+        .Some(c) => assert c.fallback_standard,
+        .None => assert false,
+    }
+    let parsed_run = parse_run_args(["run", "--spec", "s.json", "--fallback-standard"])?
+    match parsed_run {
+        .Some(c) => assert c.overrides.fallback_standard,
+        .None => assert false,
+    }
+    let parsed_steer = parse_steer_args(["steer", "--run", "r1", "--worker", "a", "--message", "m", "--fallback-standard"])?
+    match parsed_steer {
+        .Some(c) => assert c.fallback_standard,
+        .None => assert false,
+    }
+
+    let st = std.sync.Shared.new_mutex(CliMockState {
+        models_body: cli_test_catalog(),
+        chat_calls: 0u64,
+        last_model: "",
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, CliMockApi(move st_layer) } {
+    provide { std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-env-state-")?
+        defer dir.close_quiet()
+        let custom_state = dir.join("custom-state")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc = dispatch_cli_with_state_dir(
+            ["spawn", "--name", "w1", "--brief", "hi", "--repo", dir.path(), "--run-id", "env-run", "--model", "deepseek-flash"],
+            "",
+            custom_state,
+        )
+        assert rc == 0u8
+        let meta_path = std.path.join_in(std.path.PathFlavor.Posix, worker_dir(custom_state, "env-run", "w1"), "meta.json")
+        assert std.sys.Fs.exists(meta_path)?
+    }
+    }
+}
+

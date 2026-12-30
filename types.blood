@@ -1,5 +1,6 @@
 namespace fw_swarm
 
+pub const FW_SWARM_VERSION: str = "0.2.0"
 pub const DEFAULT_BASE_URL: str = "https://api.fireworks.ai/inference/v1"
 pub const DEFAULT_STATE_DIR: str = ".fw-swarm"
 pub const DEFAULT_MAX_TURNS: u64 = 16u64
@@ -70,6 +71,7 @@ pub struct TaskSpec {
     pub base_ref: str = "HEAD"
     pub max_tokens: u64 = 0u64
     pub temperature: f64 = -1.0f64
+    pub fallback_standard: bool = false
 }
 
 @derive(std.Json)
@@ -89,6 +91,7 @@ pub struct SwarmSpec {
     pub budget: SwarmBudget = SwarmBudget {}
     pub progress: bool = false
     pub json_events: bool = false
+    pub fallback_standard: bool = false
 }
 
 @derive(std.Json)
@@ -266,6 +269,7 @@ pub struct WorkerRunOpts {
     pub max_wall_sec: u64 = 0u64
     pub progress: bool = false
     pub json_events: bool = false
+    pub fallback_standard: bool = false
 }
 
 pub struct SteerOpts {
@@ -280,6 +284,7 @@ pub struct SteerOpts {
     pub base_url_override: str = ""
     pub progress: bool = false
     pub json_events: bool = false
+    pub fallback_standard: bool = false
 }
 
 pub fn swarm_err(code: str, message: str) -> SwarmError {
@@ -323,6 +328,18 @@ pub fn normalize_base_url(url: str) -> str {
     } else {
         trimmed.clone()
     }
+}
+
+pub fn default_state_dir_from_env(fw_state_dir: str, xdg_state_home: str) -> str {
+    let fw = fw_state_dir.trim()
+    if !fw.is_empty() {
+        return fw.clone()
+    }
+    let xdg = xdg_state_home.trim()
+    if !xdg.is_empty() {
+        return std.path.join_in(std.path.PathFlavor.Posix, xdg, "fw-swarm")
+    }
+    DEFAULT_STATE_DIR.clone()
 }
 
 priv fn is_ascii_digit(b: u8) -> bool {

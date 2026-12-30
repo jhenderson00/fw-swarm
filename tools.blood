@@ -82,32 +82,40 @@ priv fn verify_ancestor_confined(canon_root: str, lex_target: str, rel_path: str
     let cur = lex_target.clone()
     let suffix_parts: Vec<str> = []
     loop {
-        let exists_cur = try { std.sys.Fs.exists(cur)? } catch {
-            std.sys.IoError { kind, path } => {
-                fail swarm_err(ERR_TOOL, "could not inspect ancestor ${path}: ${kind.message()}")
-            }
-        }
-        if exists_cur {
-            let resolved_anc = try { std.path.resolve(cur)? } catch {
-                std.sys.IoError { kind, path } => {
-                    fail swarm_err(ERR_TOOL, "could not resolve ancestor ${path}: ${kind.message()}")
+        let lstat_res = try { std.sys.Fs.lstat(cur)? }
+        match lstat_res {
+            .Ok(st) => {
+                let is_link = st.kind is .Symlink
+                let resolved_anc = match try { std.path.resolve(cur)? } {
+                    .Ok(r) => r,
+                    .Err(std.sys.IoError { kind, path }) => {
+                        if is_link {
+                            fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+                        }
+                        fail swarm_err(ERR_TOOL, "could not resolve ancestor ${path}: ${kind.message()}")
+                    },
                 }
-            }
-            if !is_confined_posix(canon_root, resolved_anc) {
-                fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
-            }
-            let out = resolved_anc
-            let n = suffix_parts.len()
-            loop (i: u64 = n) {
-                if i == 0u64 { break }
-                out = std.path.join_in(flavor, out, suffix_parts[i - 1u64])
-                continue(i - 1u64)
-            }
-            let norm_out = std.path.normalize_in(flavor, out)
-            if !is_confined_posix(canon_root, norm_out) {
-                fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
-            }
-            return norm_out
+                if !is_confined_posix(canon_root, resolved_anc) {
+                    fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+                }
+                let out = resolved_anc
+                let n = suffix_parts.len()
+                loop (i: u64 = n) {
+                    if i == 0u64 { break }
+                    out = std.path.join_in(flavor, out, suffix_parts[i - 1u64])
+                    continue(i - 1u64)
+                }
+                let norm_out = std.path.normalize_in(flavor, out)
+                if !is_confined_posix(canon_root, norm_out) {
+                    fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+                }
+                return norm_out
+            },
+            .Err(std.sys.IoError { kind, path }) => {
+                if !(kind is .NotFound) {
+                    fail swarm_err(ERR_TOOL, "could not inspect ancestor ${path}: ${kind.message()}")
+                }
+            },
         }
         let name = try { std.path.file_name_in(flavor, cur)? } catch {
             std.NotFound => { break }

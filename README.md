@@ -53,12 +53,13 @@ Supported speed tiers: `standard`, `fast`, `ultrafast`, `flex`, `spot`, `flex-sp
 
 ```bash
 fw-swarm --help
+fw-swarm --version
 fw-swarm check-proxy [--base-url URL]
 fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]
 fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]
-fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
-fw-swarm run --spec FILE [--model ID] [--speed TIER] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
-fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--fallback-standard] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--fallback-standard] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
 fw-swarm status --run RUN_ID [--state-dir DIR]
 fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]
 fw-swarm apply --run RUN_ID --worker NAME [--dry-run] [--state-dir DIR]
@@ -69,12 +70,12 @@ fw-swarm cleanup --run RUN_ID [--worker NAME] [--keep-branch] [--dry-run] [--pur
 
 - **`models`**: Queries `/models` and emits `{base_url, total, models, entries}` where each `ModelInfo` entry includes `id`, `base_model`, `kind`, `speed`, `supports_chat`, `supports_tools`, `context_length`, and `created`. Filter with `--family`, `--speed`, and `--tools-only` (or `--all`).
 - **`resolve-model`**: Resolves `--spec`, `--model`, `--family`, and `--speed` against `/models` (optionally cached under `--state-dir`) and lists discovered speeds (`--list-speeds`).
-- **`spawn` / `run`**: Supports `--model` and `--speed` globally or per-task in the spec JSON, `--base-ref` for worktree creation, `--max-tokens` / `--temperature`, swarm budgets (`--max-total-tokens`, `--max-wall-sec`, or `budget` in spec JSON), and streaming progress (`--progress` human lines or `--json-events` NDJSON on `stderr`).
-- **`steer`**: Resumes a persisted worker conversation and optionally switches model (`--model`) or speed tier (`--speed`) mid-session while preserving provenance.
+- **`spawn` / `run`**: Supports `--model` and `--speed` globally or per-task in the spec JSON, `--fallback-standard` (opt-in HTTP `403` failover from spot/router tiers to the direct `standard` model), `--base-ref` for worktree creation, `--max-tokens` / `--temperature`, swarm budgets (`--max-total-tokens`, `--max-wall-sec`, or `budget` in spec JSON), and streaming progress (`--progress` human lines or `--json-events` NDJSON on `stderr`).
+- **`steer`**: Resumes a persisted worker conversation and optionally switches model (`--model`) or speed tier (`--speed`) mid-session while preserving provenance (and supports `--fallback-standard`).
 - **`diff` / `apply`**: `diff` outputs tracked patches plus `untracked_files`; `apply` validates (`--dry-run`) and cleanly applies both tracked patches and untracked new files into the target repo.
 - **`cleanup`**: Removes worktrees and branches (`--keep-branch` retains branches, `--dry-run` previews actions, `--purge-state` also deletes `<state_dir>/<run_id>`).
 
-All commands emit machine-readable JSON on `stdout` and human-readable errors / optional progress events on `stderr`. Persisted worker state (`meta.json`, `messages.json`, `provenance.json`, `result.json`) lives under `<state_dir>/<run_id>/<worker_name>/` (default `.fw-swarm`).
+All commands emit machine-readable JSON on `stdout` (except `--help` / `--version`) and human-readable errors / optional progress events on `stderr`. Persisted worker state (`meta.json`, `messages.json`, `provenance.json`, `result.json`) lives under `<state_dir>/<run_id>/<worker_name>/`, where default `<state_dir>` is `$FW_SWARM_STATE_DIR`, else `$XDG_STATE_HOME/fw-swarm`, else `.fw-swarm` (worktree runs warn if an in-repo state dir is not gitignored).
 
 ## Local Development & Verification
 

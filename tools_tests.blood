@@ -111,6 +111,15 @@ test "symlink escapes are blocked for read, write, dangling write, grep, and glo
         assert !gl.output.contains("link_dangling.txt")
         assert !gl.output.contains("secret.txt")
 
+        // Intermediate dangling symlink directory blocked at confinement time
+        let dangling_dir_target = "/tmp/fw-swarm-does-not-exist-xyz"
+        std.sys.Fs.symlink(dangling_dir_target, std.path.join_in(flavor, ws_root, "dangling_dir"))?
+        let dang_dir_res = try { resolve_confined_path(ws_root, "dangling_dir/new.txt")? }
+        match dang_dir_res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("escapes workspace root"),
+        }
+
         // Symlink confined inside workspace is allowed
         let rd_ok = execute_tool_req(ToolExecRequest { mode: "read-only", workspace: ws_root.clone(), tool_name: "read_file", args_json: "{\"path\":\"link_inside.txt\"}" })
         assert !rd_ok.is_error
