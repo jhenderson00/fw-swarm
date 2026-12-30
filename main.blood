@@ -1,0 +1,416 @@
+namespace fw_swarm
+
+priv fn usage_text() -> str {
+    """
+    fw-swarm — Fireworks DeepSeek Flash worker runner (Blood v0.0.28)
+
+    Usage:
+      fw-swarm --help
+      fw-swarm check-proxy [--base-url URL]
+      fw-swarm resolve-model [--base-url URL] [--timeout-sec S]
+      fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--run-id ID] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL]
+      fw-swarm run --spec FILE [--model ID] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL]
+      fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL]
+      fw-swarm status --run RUN_ID [--state-dir DIR]
+      fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]
+      fw-swarm cleanup --run RUN_ID [--worker NAME] [--state-dir DIR]
+
+    Auth:
+      In Antigravity Remote Agents, leave FIREWORKS_API_KEY unset so the
+      Network Secrets egress proxy injects Authorization: Bearer <secret>
+      on requests to api.fireworks.ai. For local runs, export FIREWORKS_API_KEY.
+    """
+}
+
+priv fn print_json(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+}
+
+priv fn print_err_json(e: SwarmError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(format_error(e))
+    print_json(std.json.encode(ErrorEnvelope { error: format_error(e) }))
+}
+
+priv fn next_flag_val(args: [str], idx: u64, flag: str) -> str fails { SwarmError } {
+    if idx + 1u64 >= args.len() {
+        fail swarm_err("bad_args", "missing value for ${flag}")
+    }
+    args[idx + 1u64].clone()
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { SwarmError } {
+    std.num.parse_u64(val) catch {
+        _ => { fail swarm_err("bad_args", "invalid integer for ${flag}: ${val}") }
+    }
+}
+
+priv fn cmd_check_proxy(args: [str], api_key: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let base_url = DEFAULT_BASE_URL
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        match args[i] {
+            "--base-url" => {
+                base_url = try { next_flag_val(args, i, "--base-url")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+                i += 2u64
+            },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+    }
+    let res = check_proxy(base_url, api_key)
+    print_json(std.json.encode(res))
+    if res.unauth_ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_resolve_model(args: [str]) -> u8 needs { FireworksApi, std.sys.Stdio } {
+    let base_url = DEFAULT_BASE_URL
+    let timeout_sec: u64 = 30u64
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        match args[i] {
+            "--base-url" => {
+                base_url = try { next_flag_val(args, i, "--base-url")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+                i += 2u64
+            },
+            "--timeout-sec" => {
+                let raw = try { next_flag_val(args, i, "--timeout-sec")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+                timeout_sec = try { parse_u64_flag(raw, "--timeout-sec")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+                i += 2u64
+            },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+    }
+    let res = try { fetch_and_resolve_model(base_url, timeout_sec)? } catch {
+        e => { print_err_json(e); return 1u8 }
+    }
+    print_json(std.json.encode(res))
+    0u8
+}
+
+priv fn cmd_spawn(args: [str]) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let name = ""
+    let brief = ""
+    let repo = "."
+    let mode = "read-only"
+    let model = ""
+    let run_id = ""
+    let max_turns = DEFAULT_MAX_TURNS
+    let timeout_sec = DEFAULT_TIMEOUT_SEC
+    let state_dir = DEFAULT_STATE_DIR
+    let base_url = DEFAULT_BASE_URL
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let flag = args[i]
+        let val = try { next_flag_val(args, i, flag)? } catch {
+            e => { print_err_json(e); return 2u8 }
+        }
+        match flag {
+            "--name" => { name = val },
+            "--brief" => { brief = val },
+            "--repo" => { repo = val },
+            "--mode" => { mode = val },
+            "--model" => { model = val },
+            "--run-id" => { run_id = val },
+            "--state-dir" => { state_dir = val },
+            "--base-url" => { base_url = val },
+            "--max-turns" => {
+                max_turns = try { parse_u64_flag(val, "--max-turns")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            "--timeout-sec" => {
+                timeout_sec = try { parse_u64_flag(val, "--timeout-sec")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+        i += 2u64
+    }
+    if name.is_empty() || brief.is_empty() {
+        print_err_json(swarm_err("bad_args", "spawn requires --name and --brief"))
+        return 2u8
+    }
+    let eff_run = if run_id.is_empty() { generate_run_id() } else { run_id }
+    let eff_model = if !model.is_empty() {
+        model
+    } else {
+        try { fetch_and_resolve_model(base_url, timeout_sec)?.model } catch {
+            e => { print_err_json(e); return 1u8 }
+        }
+    }
+    let task = TaskSpec { name, brief, repo, mode, model: eff_model.clone(), max_turns, timeout_sec }
+    let res = run_worker(eff_run, task, base_url, eff_model, max_turns, timeout_sec, state_dir)
+    print_json(std.json.encode(res))
+    if res.status == "done" { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_run(args: [str]) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let spec_path = ""
+    let model = ""
+    let max_parallel: u64 = 0u64
+    let max_turns: u64 = 0u64
+    let timeout_sec: u64 = 0u64
+    let state_dir = ""
+    let base_url = ""
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let flag = args[i]
+        let val = try { next_flag_val(args, i, flag)? } catch {
+            e => { print_err_json(e); return 2u8 }
+        }
+        match flag {
+            "--spec" => { spec_path = val },
+            "--model" => { model = val },
+            "--state-dir" => { state_dir = val },
+            "--base-url" => { base_url = val },
+            "--max-parallel" => {
+                max_parallel = try { parse_u64_flag(val, "--max-parallel")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            "--max-turns" => {
+                max_turns = try { parse_u64_flag(val, "--max-turns")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            "--timeout-sec" => {
+                timeout_sec = try { parse_u64_flag(val, "--timeout-sec")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+        i += 2u64
+    }
+    if spec_path.is_empty() {
+        print_err_json(swarm_err("bad_args", "run requires --spec FILE"))
+        return 2u8
+    }
+    let spec_text = try { std.sys.Fs.read_text(spec_path)? } catch {
+        std.sys.IoError { kind, path } => { print_err_json(swarm_err("io", "could not read spec ${path}: ${kind.message()}")); return 1u8 }
+        std.Malformed { .. } => { print_err_json(swarm_err("bad_json", "spec ${spec_path} is not valid UTF-8")); return 1u8 }
+    }
+    let spec = try { std.json.decode<SwarmSpec>(spec_text)? } catch {
+        e => { print_err_json(swarm_err("bad_json", "invalid spec JSON: ${e.format()}")); return 2u8 }
+    }
+    let summary = try { run_swarm(spec, base_url, model, max_parallel, max_turns, timeout_sec, state_dir)? } catch {
+        e => { print_err_json(e); return 1u8 }
+    }
+    print_json(std.json.encode(summary))
+    if summary.failed == 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_steer(args: [str]) -> u8 needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let run_id = ""
+    let worker_name = ""
+    let message = ""
+    let max_turns = DEFAULT_MAX_TURNS
+    let timeout_sec = DEFAULT_TIMEOUT_SEC
+    let state_dir = DEFAULT_STATE_DIR
+    let base_url = ""
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let flag = args[i]
+        let val = try { next_flag_val(args, i, flag)? } catch {
+            e => { print_err_json(e); return 2u8 }
+        }
+        match flag {
+            "--run" => { run_id = val },
+            "--worker" => { worker_name = val },
+            "--message" => { message = val },
+            "--state-dir" => { state_dir = val },
+            "--base-url" => { base_url = val },
+            "--max-turns" => {
+                max_turns = try { parse_u64_flag(val, "--max-turns")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            "--timeout-sec" => {
+                timeout_sec = try { parse_u64_flag(val, "--timeout-sec")? } catch {
+                    e => { print_err_json(e); return 2u8 }
+                }
+            },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+        i += 2u64
+    }
+    if run_id.is_empty() || worker_name.is_empty() || message.is_empty() {
+        print_err_json(swarm_err("bad_args", "steer requires --run, --worker, and --message"))
+        return 2u8
+    }
+    let res = try { steer_worker(run_id, worker_name, message, max_turns, timeout_sec, state_dir, base_url)? } catch {
+        e => { print_err_json(e); return 1u8 }
+    }
+    print_json(std.json.encode(res))
+    if res.status == "done" { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let run_id = ""
+    let state_dir = DEFAULT_STATE_DIR
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let flag = args[i]
+        let val = try { next_flag_val(args, i, flag)? } catch {
+            e => { print_err_json(e); return 2u8 }
+        }
+        match flag {
+            "--run" => { run_id = val },
+            "--state-dir" => { state_dir = val },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+        i += 2u64
+    }
+    if run_id.is_empty() {
+        print_err_json(swarm_err("bad_args", "status requires --run RUN_ID"))
+        return 2u8
+    }
+    let report = try { load_status(state_dir, run_id)? } catch {
+        e => { print_err_json(e); return 1u8 }
+    }
+    print_json(std.json.encode(report))
+    0u8
+}
+
+priv fn cmd_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let run_id = ""
+    let worker_name = ""
+    let state_dir = DEFAULT_STATE_DIR
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let flag = args[i]
+        let val = try { next_flag_val(args, i, flag)? } catch {
+            e => { print_err_json(e); return 2u8 }
+        }
+        match flag {
+            "--run" => { run_id = val },
+            "--worker" => { worker_name = val },
+            "--state-dir" => { state_dir = val },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+        i += 2u64
+    }
+    if run_id.is_empty() || worker_name.is_empty() {
+        print_err_json(swarm_err("bad_args", "diff requires --run and --worker"))
+        return 2u8
+    }
+    let report = try { load_diff(state_dir, run_id, worker_name)? } catch {
+        e => { print_err_json(e); return 1u8 }
+    }
+    print_json(std.json.encode(report))
+    0u8
+}
+
+priv fn cmd_cleanup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let run_id = ""
+    let worker_name = ""
+    let state_dir = DEFAULT_STATE_DIR
+    let n = args.len()
+    let i: u64 = 1u64
+    loop {
+        if i >= n { break }
+        let flag = args[i]
+        let val = try { next_flag_val(args, i, flag)? } catch {
+            e => { print_err_json(e); return 2u8 }
+        }
+        match flag {
+            "--run" => { run_id = val },
+            "--worker" => { worker_name = val },
+            "--state-dir" => { state_dir = val },
+            other => {
+                print_err_json(swarm_err("bad_args", "unknown flag: ${other}"))
+                return 2u8
+            },
+        }
+        i += 2u64
+    }
+    if run_id.is_empty() {
+        print_err_json(swarm_err("bad_args", "cleanup requires --run RUN_ID"))
+        return 2u8
+    }
+    let report = try { cleanup_run(state_dir, run_id, worker_name)? } catch {
+        e => { print_err_json(e); return 1u8 }
+    }
+    print_json(std.json.encode(report))
+    if report.errors.is_empty() { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            try { std.sys.Stdio.write_out("${usage_text()}\n")? } catch { _ => () }
+            return 0u8
+        }
+        // Read FIREWORKS_API_KEY once on the main thread (Env is not shareable across task threads).
+        let api_key = std.sys.Env.var("FIREWORKS_API_KEY") ?? ""
+        let proxy_key = api_key.clone()
+        provide { CurlFireworksApiWithKey(move api_key) } {
+            let sub = args[0]
+            match sub {
+                "--help" | "-h" | "help" => {
+                    try { std.sys.Stdio.write_out("${usage_text()}\n")? } catch { _ => () }
+                    0u8
+                },
+                "check-proxy" => cmd_check_proxy(args, proxy_key),
+                "resolve-model" => cmd_resolve_model(args),
+                "spawn" => cmd_spawn(args),
+                "run" => cmd_run(args),
+                "steer" => cmd_steer(args),
+                "status" => cmd_status(args),
+                "diff" => cmd_diff(args),
+                "cleanup" => cmd_cleanup(args),
+                other => {
+                    print_err_json(swarm_err("bad_args", "unknown command: ${other}"))
+                    try { std.sys.Stdio.write_out("${usage_text()}\n")? } catch { _ => () }
+                    2u8
+                },
+            }
+        }
+    }
+}

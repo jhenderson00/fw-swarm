@@ -1,0 +1,111 @@
+namespace fw_swarm
+
+pub layer ScriptedWorkerApi(move step_counter: std.sync.Shared<std.sync.Mutex<u64>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse {
+            status: 200u16,
+            body: "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\"}]}",
+            error: "",
+        }
+    }
+
+    fn chat_completions(_base_url: str, _body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let step = std.sync.Shared.with_mutex(step_counter) { s =>
+            s += 1u64
+            s
+        }
+        let body = if step == 1u64 {
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}"
+        } else if step == 2u64 {
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"world\\\",\\\"replacement\\\":\\\"blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":30,\"total_tokens\":180}}"
+        } else if step == 3u64 {
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"updated hello.txt to blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":15,\"total_tokens\":195}}"
+        } else if step == 4u64 {
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"blood\\\",\\\"replacement\\\":\\\"blood-v0.0.28\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":210,\"completion_tokens\":25,\"total_tokens\":235}}"
+        } else {
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"updated hello.txt to blood-v0.0.28\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":240,\"completion_tokens\":10,\"total_tokens\":250}}"
+        }
+        HttpResponse { status: 200u16, body: body.trim(), error: "" }
+    }
+}
+
+priv fn init_temp_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } fails { SwarmError } {
+    std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, repo_dir, "hello.txt"), "hello world\n") catch {
+        e => { fail swarm_err("io", "write hello.txt failed: ${e.path}") }
+    }
+    let cmds: Vec<Vec<str>> = [
+        ["init"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "FW Swarm Test"],
+        ["add", "hello.txt"],
+        ["commit", "-m", "init"],
+    ]
+    for c in cmds {
+        let out = run_git(repo_dir, c)?
+        if !exit_ok(out.status) {
+            fail swarm_err("git", "git setup failed: ${out.stderr}")
+        }
+    }
+}
+
+test "worker run, steer, diff, and cleanup work end-to-end with mocked FireworksApi" {
+    let counter = std.sync.Shared.new_mutex(0u64)
+    let counter_layer = counter.share()
+    defer std.sync.Shared.release_mutex(move counter)
+    provide { std.sys.Host, ScriptedWorkerApi(move counter_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-e2e-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_temp_repo(repo)?
+
+        let task = TaskSpec {
+            name: "editor",
+            brief: "Replace world with blood in hello.txt",
+            repo: repo.clone(),
+            mode: "worktree",
+            model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            max_turns: 6u64,
+            timeout_sec: 30u64,
+        }
+        let res = run_worker(
+            "run1",
+            task,
+            DEFAULT_BASE_URL,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            6u64,
+            30u64,
+            state.clone(),
+        )
+        assert res.status == "done"
+        assert res.turns == 3u64
+        assert res.usage.total_tokens == 495u64
+        assert !res.model_mismatch
+        assert res.observed_models.len() == 1u64
+        assert res.observed_models[0] == "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        assert res.summary.contains("blood")
+
+        // Steer the persisted worker for a second edit pass.
+        let steered = steer_worker("run1", "editor", "Now change blood to blood-v0.0.28", 6u64, 30u64, state.clone(), "")?
+        assert steered.status == "done"
+        assert steered.turns == 5u64
+        assert steered.usage.total_tokens == 980u64
+        assert steered.summary.contains("blood-v0.0.28")
+
+        // Check diff report sees the change in the isolated worktree.
+        let diff = load_diff(state.clone(), "run1", "editor")?
+        assert diff.patch.contains("-hello world")
+        assert diff.patch.contains("+hello blood-v0.0.28")
+
+        // Original repo checkout must remain untouched.
+        let orig = std.sys.Fs.read_text(std.path.join_in(std.path.PathFlavor.Posix, repo, "hello.txt"))?
+        assert orig == "hello world\n"
+
+        // Cleanup removes the worktree cleanly.
+        let cleaned = cleanup_run(state.clone(), "run1", "")?
+        assert cleaned.errors.is_empty()
+        assert cleaned.removed.len() == 1u64
+        assert cleaned.removed[0] == "editor"
+    }
+}

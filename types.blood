@@ -1,0 +1,245 @@
+namespace fw_swarm
+
+pub const DEFAULT_BASE_URL: str = "https://api.fireworks.ai/inference/v1"
+pub const DEFAULT_STATE_DIR: str = ".fw-swarm"
+pub const DEFAULT_MAX_TURNS: u64 = 16u64
+pub const DEFAULT_TIMEOUT_SEC: u64 = 120u64
+pub const DEFAULT_MAX_PARALLEL: u64 = 4u64
+pub const TOOL_OUTPUT_MAX_BYTES: u64 = 16384u64
+
+@derive(std.Json)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct ProxyCheckResult {
+    pub base_url: str
+    pub unauth_status: u16
+    pub unauth_ok: bool
+    pub dummy_auth_status: u16
+    pub dummy_auth_ok: bool
+    pub local_key_present: bool
+    pub recommendation: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct ModelResolution {
+    pub model: str
+    pub candidates: Vec<str>
+}
+
+@derive(std.Json)
+pub struct TaskSpec {
+    pub name: str
+    pub brief: str
+    pub repo: str = "."
+    pub mode: str = "read-only"
+    pub model: str = ""
+    pub max_turns: u64 = 0u64
+    pub timeout_sec: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct SwarmSpec {
+    pub run_id: str = ""
+    pub base_url: str = ""
+    pub model: str = ""
+    pub max_parallel: u64 = 4u64
+    pub max_turns: u64 = 16u64
+    pub timeout_sec: u64 = 120u64
+    pub state_dir: str = ".fw-swarm"
+    pub tasks: Vec<TaskSpec>
+}
+
+@derive(std.Json)
+pub struct TurnProvenance {
+    pub turn: u64
+    pub requested_model: str
+    pub returned_model: str
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+    pub tool_calls: u64
+    pub http_status: u16
+}
+
+@derive(std.Json)
+pub struct UsageSummary {
+    pub prompt_tokens: u64 = 0u64
+    pub completion_tokens: u64 = 0u64
+    pub total_tokens: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct WorkerMeta {
+    pub run_id: str
+    pub name: str
+    pub repo: str
+    pub workspace: str
+    pub branch: str
+    pub mode: str
+    pub model: str
+    pub base_url: str
+    pub state_dir: str
+    pub created_at_ns: i64
+}
+
+@derive(std.Json)
+pub struct WorkerResult {
+    pub run_id: str
+    pub name: str
+    pub status: str
+    pub mode: str
+    pub requested_model: str
+    pub observed_models: Vec<str>
+    pub model_mismatch: bool
+    pub workspace: str
+    pub branch: str
+    pub turns: u64
+    pub usage: UsageSummary
+    pub summary: str
+    pub error: str
+    pub diff_stat: str
+    pub duration_ms: u64
+}
+
+@derive(std.Json)
+pub struct RunSummary {
+    pub run_id: str
+    pub base_url: str
+    pub model: str
+    pub total_workers: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub total_usage: UsageSummary
+    pub workers: Vec<WorkerResult>
+}
+
+@derive(std.Json)
+pub struct StatusReport {
+    pub run_id: str
+    pub workers: Vec<WorkerResult>
+}
+
+@derive(std.Json)
+pub struct DiffReport {
+    pub run_id: str
+    pub worker: str
+    pub branch: str
+    pub workspace: str
+    pub diff_stat: str
+    pub patch: str
+}
+
+@derive(std.Json)
+pub struct CleanupReport {
+    pub run_id: str
+    pub removed: Vec<str>
+    pub errors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ErrorEnvelope {
+    pub error: str
+}
+
+pub struct SwarmError {
+    pub code: str
+    pub message: str
+}
+
+pub fn swarm_err(code: str, message: str) -> SwarmError {
+    SwarmError { code: code.clone(), message: message.clone() }
+}
+
+pub fn format_error(e: SwarmError) -> str {
+    "${e.code}: ${e.message}"
+}
+
+pub fn exit_code_of(e: std.sys.Exit) -> i32 {
+    match e {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => -1i32,
+    }
+}
+
+pub fn exit_ok(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn normalize_base_url(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return DEFAULT_BASE_URL.clone()
+    }
+    if trimmed.ends_with("/") {
+        trimmed[0..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn sanitize_id(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('-')
+        }
+        continue(i + 1u64)
+    }
+    let s = out.to_str() ?? "item"
+    if s.is_empty() || s == "." || s == ".." {
+        "item"
+    } else {
+        s
+    }
+}
+
+pub fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let out = s[0..cut].clone()
+    out.push("\n... [truncated ${s.len() - cut} bytes]")
+    out
+}
+
+pub fn usage_add(a: UsageSummary, b: UsageSummary) -> UsageSummary {
+    UsageSummary {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        total_tokens: a.total_tokens + b.total_tokens,
+    }
+}
+
+pub fn push_unique_str(mut list: Vec<str>, item: str) {
+    if item.is_empty() {
+        return
+    }
+    for existing in list {
+        if existing == item {
+            return
+        }
+    }
+    list.push(item.clone())
+}

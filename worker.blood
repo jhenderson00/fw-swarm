@@ -1,0 +1,554 @@
+namespace fw_swarm
+
+pub fn system_prompt_for_mode(mode: str) -> str {
+    if mode == "worktree" {
+        "You are a focused coding worker operating inside an isolated git worktree. Use read_file, list_files, grep, write_file, edit_file, and run_bash to complete your assigned slice strictly within the workspace. Run relevant verification checks when you make edits. When complete, call finish with a concise summary including concrete file paths, commands run, and any remaining uncertainties. Never print or exfiltrate secrets."
+    } else {
+        "You are a focused read-only investigation worker. Use read_file, list_files, and grep to inspect the workspace and answer your assigned question with concrete file paths and line references. Do not attempt writes or shell execution. When complete, call finish with a concise summary of findings, evidence, and uncertainties."
+    }
+}
+
+pub fn json_string(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn make_role_message(role: str, content: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"role\":")
+    std.json.push_str(mut b, role)
+    b.push_str(",\"content\":")
+    std.json.push_str(mut b, content)
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+pub fn make_tool_message(tool_call_id: str, content: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+    std.json.push_str(mut b, tool_call_id)
+    b.push_str(",\"content\":")
+    std.json.push_str(mut b, content)
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+pub fn encode_messages_array(messages: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    let n = messages.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str(messages[i])
+        continue(i + 1u64)
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+pub fn decode_messages_array(json_text: str) -> Vec<str> fails { SwarmError } {
+    let c = std.json.Cursor.new(json_text)
+    let out: Vec<str> = []
+    loop {
+        let elem_opt = c.next_elem() catch {
+            e => { fail swarm_err("bad_json", "invalid messages.json: ${e.format()}") }
+        }
+        let elem = match elem_opt {
+            .Some(el) => el,
+            .None => { break },
+        }
+        let raw = elem.raw() catch {
+            e => { fail swarm_err("bad_json", "invalid message element: ${e.format()}") }
+        }
+        let s = std.text.from_utf8_slice(raw) catch {
+            _ => { fail swarm_err("bad_json", "non-utf8 message in messages.json") }
+        }
+        out.push(s)
+    }
+    out
+}
+
+pub fn build_chat_request(model: str, messages: Vec<str>, mode: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, model)
+    b.push_str(",\"messages\":")
+    b.push_str(encode_messages_array(messages))
+    b.push_str(",\"tools\":")
+    b.push_str(tool_schemas_json(mode))
+    b.push_str(",\"tool_choice\":\"auto\"}")
+    b.to_str() ?? "{}"
+}
+
+pub struct ParsedToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+pub struct ParsedAssistantTurn {
+    pub returned_model: str
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+    pub message_raw: str
+    pub content: str
+    pub tool_calls: Vec<ParsedToolCall>
+}
+
+pub fn parse_chat_response(body_json: str) -> ParsedAssistantTurn fails { SwarmError } {
+    let c = std.json.Cursor.new(body_json)
+    let returned_model = (c.opt_str("model") catch { _ => .None }) ?? ""
+    let prompt_tokens: u64 = 0u64
+    let completion_tokens: u64 = 0u64
+    let total_tokens: u64 = 0u64
+
+    match c.get_field("usage") catch { _ => .None } {
+        .Some(uc) => {
+            prompt_tokens = (uc.opt_u64("prompt_tokens") catch { _ => .None }) ?? 0u64
+            completion_tokens = (uc.opt_u64("completion_tokens") catch { _ => .None }) ?? 0u64
+            total_tokens = (uc.opt_u64("total_tokens") catch { _ => .None }) ?? (prompt_tokens + completion_tokens)
+        },
+        .None => (),
+    }
+
+    let choices_cur = match c.get_field("choices") catch {
+        e => { fail swarm_err("bad_json", "invalid chat response JSON: ${e.format()}") }
+    } {
+        .Some(cc) => cc,
+        .None => { fail swarm_err("bad_json", "chat response missing 'choices'") },
+    }
+    let first_choice = match choices_cur.next_elem() catch {
+        e => { fail swarm_err("bad_json", "invalid choices[0]: ${e.format()}") }
+    } {
+        .Some(ch) => ch,
+        .None => { fail swarm_err("bad_json", "chat response has empty 'choices'") },
+    }
+    let msg_cur = match first_choice.get_field("message") catch {
+        e => { fail swarm_err("bad_json", "invalid choice.message: ${e.format()}") }
+    } {
+        .Some(mc) => mc,
+        .None => { fail swarm_err("bad_json", "choice missing 'message'") },
+    }
+    let msg_raw_bytes = msg_cur.raw() catch {
+        e => { fail swarm_err("bad_json", "could not read message raw bytes: ${e.format()}") }
+    }
+    let message_raw = std.text.from_utf8_slice(msg_raw_bytes) catch {
+        _ => { fail swarm_err("bad_json", "non-utf8 message in chat response") }
+    }
+    let content = match msg_cur.get_field("content") catch { _ => .None } {
+        .Some(cc) => cc.as_str() catch { _ => "" },
+        .None => "",
+    }
+    let tool_calls: Vec<ParsedToolCall> = []
+    match msg_cur.get_field("tool_calls") catch { _ => .None } {
+        .Some(tcs_raw) => {
+            let tcs = tcs_raw
+            loop {
+                let tc_opt = tcs.next_elem() catch { _ => .None }
+                let tc = match tc_opt {
+                    .Some(t) => t,
+                    .None => { break },
+                }
+                let id = (tc.opt_str("id") catch { _ => .None }) ?? ""
+                let name: str = ""
+                let arguments: str = "{}"
+                match tc.get_field("function") catch { _ => .None } {
+                    .Some(fc) => {
+                        name = (fc.opt_str("name") catch { _ => .None }) ?? ""
+                        arguments = (fc.opt_str("arguments") catch { _ => .None }) ?? "{}"
+                    },
+                    .None => (),
+                }
+                if !name.is_empty() {
+                    tool_calls.push(ParsedToolCall { id, name, arguments })
+                }
+            }
+        },
+        .None => (),
+    }
+    ParsedAssistantTurn {
+        returned_model,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        message_raw,
+        content,
+        tool_calls,
+    }
+}
+
+pub fn worker_dir(state_dir: str, run_id: str, name: str) -> str {
+    let f = std.path.PathFlavor.Posix
+    std.path.join_in(f, std.path.join_in(f, state_dir, sanitize_id(run_id)), sanitize_id(name))
+}
+
+pub fn run_git(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { SwarmError } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, 60000000000u64)
+    std.sys.Process.run_status(cmd) catch {
+        e => { fail swarm_err("git", "failed to execute git: ${e.path}") }
+    }
+}
+
+pub fn create_worktree(
+    repo: str,
+    run_id: str,
+    worker_name: str,
+    state_dir: str,
+) -> (str, str) needs { std.sys.Process, std.sys.Fs } fails { SwarmError } {
+    let norm_repo = std.path.normalize(repo)
+    let wt_base = std.path.join_in(std.path.PathFlavor.Posix, worker_dir(state_dir, run_id, worker_name), "worktree")
+    let abs_wt = if std.path.is_abs_in(std.path.PathFlavor.Posix, wt_base) {
+        std.path.normalize(wt_base)
+    } else {
+        std.path.normalize(std.path.join_in(std.path.PathFlavor.Posix, norm_repo, wt_base))
+    }
+    let parent = std.path.parent_in(std.path.PathFlavor.Posix, abs_wt) catch { _ => norm_repo }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => { fail swarm_err("io", "could not create worktree parent ${parent}: ${e.path}") }
+    }
+    let branch = "fw-swarm/${sanitize_id(run_id)}/${sanitize_id(worker_name)}"
+    let args: Vec<str> = []
+    args.push("worktree")
+    args.push("add")
+    args.push("-B")
+    args.push(branch.clone())
+    args.push(abs_wt.clone())
+    args.push("HEAD")
+    let out = run_git(norm_repo, args)?
+    if !exit_ok(out.status) {
+        fail swarm_err("git", "git worktree add failed: ${out.stderr.trim()}")
+    }
+    (abs_wt, branch)
+}
+
+pub fn git_diff_stat(workspace: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("diff")
+    args.push("--stat")
+    args.push("HEAD")
+    let out = try { run_git(workspace, args)? } catch { _ => { return "" } }
+    if !exit_ok(out.status) {
+        return ""
+    }
+    out.stdout.trim()
+}
+
+pub fn git_diff_patch(workspace: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("diff")
+    args.push("HEAD")
+    let out = try { run_git(workspace, args)? } catch { _ => { return "" } }
+    if !exit_ok(out.status) {
+        return ""
+    }
+    out.stdout
+}
+
+pub fn remove_worktree(repo: str, workspace: str, branch: str) needs { std.sys.Process } fails { SwarmError } {
+    let args: Vec<str> = []
+    args.push("worktree")
+    args.push("remove")
+    args.push("--force")
+    args.push(workspace.clone())
+    let out = run_git(repo, args)?
+    if !exit_ok(out.status) {
+        fail swarm_err("git", "git worktree remove failed: ${out.stderr.trim()}")
+    }
+    if !branch.is_empty() {
+        let bargs: Vec<str> = []
+        bargs.push("branch")
+        bargs.push("-D")
+        bargs.push(branch.clone())
+        let _ = run_git(repo, bargs) catch { _ => { return () } }
+    }
+}
+
+priv fn persist_worker_state(
+    wdir: str,
+    meta: WorkerMeta,
+    messages: Vec<str>,
+    provenance: Vec<TurnProvenance>,
+    result: WorkerResult,
+) needs { std.sys.Fs } fails { SwarmError } {
+    std.sys.Fs.make_dir_all(wdir) catch {
+        e => { fail swarm_err("io", "could not create ${wdir}: ${e.path}") }
+    }
+    let f = std.path.PathFlavor.Posix
+    std.sys.write_text(std.path.join_in(f, wdir, "meta.json"), std.json.encode(meta)) catch {
+        e => { fail swarm_err("io", "could not write meta.json: ${e.path}") }
+    }
+    std.sys.write_text(std.path.join_in(f, wdir, "messages.json"), encode_messages_array(messages)) catch {
+        e => { fail swarm_err("io", "could not write messages.json: ${e.path}") }
+    }
+    std.sys.write_text(std.path.join_in(f, wdir, "provenance.json"), std.json.encode(provenance)) catch {
+        e => { fail swarm_err("io", "could not write provenance.json: ${e.path}") }
+    }
+    std.sys.write_text(std.path.join_in(f, wdir, "result.json"), std.json.encode(result)) catch {
+        e => { fail swarm_err("io", "could not write result.json: ${e.path}") }
+    }
+}
+
+priv fn run_agent_loop(
+    meta: WorkerMeta,
+    move messages: Vec<str>,
+    move provenance: Vec<TurnProvenance>,
+    move usage: UsageSummary,
+    move observed_models: Vec<str>,
+    max_turns: u64,
+    timeout_sec: u64,
+    start_ms: u64,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wdir = worker_dir(meta.state_dir, meta.run_id, meta.name)
+    let eff_max_turns = if max_turns == 0u64 { DEFAULT_MAX_TURNS } else { max_turns }
+    let eff_timeout = if timeout_sec == 0u64 { DEFAULT_TIMEOUT_SEC } else { timeout_sec }
+    let turns_done = provenance.len()
+    let status = "error"
+    let summary = ""
+    let err_msg = ""
+    let model_mismatch = false
+
+    // Check existing provenance for mismatch.
+    for p in provenance {
+        if !p.returned_model.is_empty() && p.returned_model != meta.model {
+            model_mismatch = true
+        }
+    }
+
+    loop (step: u64 = 0u64) {
+        if step >= eff_max_turns {
+            status = "error"
+            err_msg = "exceeded max_turns (${eff_max_turns})"
+            break
+        }
+        let req_body = build_chat_request(meta.model, messages, meta.mode)
+        let resp = call_chat_with_retry(meta.base_url, req_body, eff_timeout, 3u64)
+        if !resp.error.is_empty() {
+            status = "error"
+            err_msg = "Fireworks API error: ${resp.error}"
+            break
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            status = "error"
+            err_msg = "Fireworks API HTTP ${resp.status}: ${truncate_text(resp.body, 512u64)}"
+            break
+        }
+        let parsed = try { parse_chat_response(resp.body)? } catch {
+            e => {
+                status = "error"
+                err_msg = format_error(e)
+                break
+            }
+        }
+        turns_done += 1u64
+        let turn_usage = UsageSummary {
+            prompt_tokens: parsed.prompt_tokens,
+            completion_tokens: parsed.completion_tokens,
+            total_tokens: parsed.total_tokens,
+        }
+        usage = usage_add(usage, turn_usage)
+        if !parsed.returned_model.is_empty() {
+            push_unique_str(mut observed_models, parsed.returned_model)
+            if parsed.returned_model != meta.model {
+                model_mismatch = true
+            }
+        }
+        provenance.push(TurnProvenance {
+            turn: turns_done,
+            requested_model: meta.model.clone(),
+            returned_model: parsed.returned_model.clone(),
+            prompt_tokens: parsed.prompt_tokens,
+            completion_tokens: parsed.completion_tokens,
+            total_tokens: parsed.total_tokens,
+            tool_calls: parsed.tool_calls.len(),
+            http_status: resp.status,
+        })
+        messages.push(parsed.message_raw)
+
+        if parsed.tool_calls.is_empty() {
+            status = "done"
+            summary = parsed.content
+            break
+        }
+
+        let finish_seen = false
+        let finish_text = ""
+        for tc in parsed.tool_calls {
+            let outcome = execute_tool(meta.mode, meta.workspace, tc.name, tc.arguments)
+            let call_id = if tc.id.is_empty() { "call_${turns_done}_${tc.name}" } else { tc.id }
+            messages.push(make_tool_message(call_id, outcome.output))
+            if outcome.finished {
+                finish_seen = true
+                finish_text = outcome.finish_summary
+            }
+        }
+        if finish_seen {
+            status = "done"
+            summary = finish_text
+            break
+        }
+        continue(step + 1u64)
+    }
+
+    let diff_stat = if meta.mode == "worktree" {
+        git_diff_stat(meta.workspace)
+    } else {
+        ""
+    }
+    let now_ms = std.sys.Clock.now() / 1000000u64
+    let duration_ms = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+
+    let result = WorkerResult {
+        run_id: meta.run_id.clone(),
+        name: meta.name.clone(),
+        status,
+        mode: meta.mode.clone(),
+        requested_model: meta.model.clone(),
+        observed_models,
+        model_mismatch,
+        workspace: meta.workspace.clone(),
+        branch: meta.branch.clone(),
+        turns: turns_done,
+        usage,
+        summary,
+        error: err_msg,
+        diff_stat,
+        duration_ms,
+    }
+    persist_worker_state(wdir, meta, messages, provenance, result) catch { _ => () }
+    result
+}
+
+pub fn run_worker(
+    run_id: str,
+    task: TaskSpec,
+    base_url: str,
+    default_model: str,
+    default_max_turns: u64,
+    default_timeout_sec: u64,
+    state_dir: str,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start_ms = std.sys.Clock.now() / 1000000u64
+    let norm_mode = if task.mode == "worktree" { "worktree" } else { "read-only" }
+    let model = if !task.model.trim().is_empty() { task.model.trim() } else { default_model }
+    let eff_max_turns = if task.max_turns > 0u64 { task.max_turns } else { default_max_turns }
+    let eff_timeout = if task.timeout_sec > 0u64 { task.timeout_sec } else { default_timeout_sec }
+    let repo = if task.repo.trim().is_empty() { "." } else { task.repo.trim() }
+    let norm_repo = std.path.normalize(repo)
+    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
+    let norm_url = normalize_base_url(base_url)
+
+    let workspace = norm_repo.clone()
+    let branch = ""
+    if norm_mode == "worktree" {
+        let wt = try { create_worktree(norm_repo, run_id, task.name, eff_state)? } catch {
+            e => {
+                let err_res = WorkerResult {
+                    run_id: run_id.clone(),
+                    name: task.name.clone(),
+                    status: "error",
+                    mode: norm_mode,
+                    requested_model: model,
+                    observed_models: [],
+                    model_mismatch: false,
+                    workspace: norm_repo,
+                    branch: "",
+                    turns: 0u64,
+                    usage: UsageSummary {},
+                    summary: "",
+                    error: format_error(e),
+                    diff_stat: "",
+                    duration_ms: 0u64,
+                }
+                return err_res
+            }
+        }
+        workspace = wt.0
+        branch = wt.1
+    }
+
+    let meta = WorkerMeta {
+        run_id: run_id.clone(),
+        name: task.name.clone(),
+        repo: norm_repo,
+        workspace,
+        branch,
+        mode: norm_mode.clone(),
+        model,
+        base_url: norm_url,
+        state_dir: eff_state,
+        created_at_ns: std.sys.Clock.wall().ns,
+    }
+    let messages: Vec<str> = []
+    messages.push(make_role_message("system", system_prompt_for_mode(norm_mode)))
+    messages.push(make_role_message("user", task.brief))
+    run_agent_loop(
+        meta,
+        move messages,
+        [],
+        UsageSummary {},
+        [],
+        eff_max_turns,
+        eff_timeout,
+        start_ms,
+    )
+}
+
+pub fn steer_worker(
+    run_id: str,
+    worker_name: str,
+    message: str,
+    max_turns: u64,
+    timeout_sec: u64,
+    state_dir: str,
+    base_url_override: str,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SwarmError } {
+    let start_ms = std.sys.Clock.now() / 1000000u64
+    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
+    let wdir = worker_dir(eff_state, run_id, worker_name)
+    let f = std.path.PathFlavor.Posix
+
+    let meta_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "meta.json")) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err("not_found", "could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { fail swarm_err("bad_json", "invalid UTF-8 in meta.json in ${wdir}") }
+    }
+    let meta = std.json.decode<WorkerMeta>(meta_text) catch {
+        e => { fail swarm_err("bad_json", "invalid meta.json: ${e.format()}") }
+    }
+    if !base_url_override.trim().is_empty() {
+        meta.base_url = normalize_base_url(base_url_override)
+    }
+    let msgs_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "messages.json")) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err("not_found", "could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { fail swarm_err("bad_json", "invalid UTF-8 in messages.json") }
+    }
+    let messages = decode_messages_array(msgs_text)?
+
+    let prov_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "provenance.json")) catch {
+        _ => "[]"
+    }
+    let provenance = std.json.decode<Vec<TurnProvenance>>(prov_text) catch { _ => [] }
+    let usage = UsageSummary {}
+    let observed: Vec<str> = []
+    for p in provenance {
+        usage = usage_add(usage, UsageSummary {
+            prompt_tokens: p.prompt_tokens,
+            completion_tokens: p.completion_tokens,
+            total_tokens: p.total_tokens,
+        })
+        push_unique_str(mut observed, p.returned_model)
+    }
+    messages.push(make_role_message("user", message))
+    run_agent_loop(meta, move messages, move provenance, move usage, move observed, max_turns, timeout_sec, start_ms)
+}

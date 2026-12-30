@@ -1,0 +1,5 @@
+Package {
+    name: "fw_swarm"
+    version: "0.1.0"
+    entry: "fw_swarm.main"
+}

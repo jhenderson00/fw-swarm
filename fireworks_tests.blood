@@ -1,0 +1,93 @@
+namespace fw_swarm
+
+test "resolve_latest_deepseek_flash picks latest dated v4p1 snapshot" {
+    let models_json = """
+    {
+      "object": "list",
+      "data": [
+        {"id": "accounts/fireworks/models/llama-v3p3-70b-instruct"},
+        {"id": "accounts/fireworks/models/deepseek-v4-flash-0731"},
+        {"id": "accounts/fireworks/models/deepseek-v4p1-flash"},
+        {"id": "accounts/fireworks/models/deepseek-v4p1-flash-1017"},
+        {"id": "accounts/fireworks/models/deepseek-v4p1-flash-1214"},
+        {"id": "accounts/fireworks/models/deepseek-v4-pro-0813"}
+      ]
+    }
+    """
+    let res = resolve_latest_deepseek_flash(models_json)?
+    assert res.model == "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    assert res.candidates.len() == 4u64
+}
+
+test "resolve_latest_deepseek_flash falls back to undated v4p1 flash" {
+    let models_json = """
+    {
+      "object": "list",
+      "data": [
+        {"id": "accounts/fireworks/models/deepseek-v4-flash-0731"},
+        {"id": "accounts/fireworks/models/deepseek-v4p1-flash"},
+        {"id": "accounts/fireworks/models/glm-5p2"}
+      ]
+    }
+    """
+    let res = resolve_latest_deepseek_flash(models_json)?
+    assert res.model == "accounts/fireworks/models/deepseek-v4p1-flash"
+    assert res.candidates.len() == 2u64
+}
+
+test "resolve_latest_deepseek_flash fails cleanly when none match" {
+    let models_json = "{\"object\":\"list\",\"data\":[{\"id\":\"accounts/fireworks/models/kimi-k2p6\"}]}"
+    let res = try { resolve_latest_deepseek_flash(models_json)? }
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == "no_matching_model",
+    }
+}
+
+test "parse_curl_output splits body and HTTP status code" {
+    let ok_resp = parse_curl_output("{\"data\":[]}\n200\n", "", true, false)
+    assert ok_resp.status == 200u16
+    assert ok_resp.body == "{\"data\":[]}"
+    assert ok_resp.error.is_empty()
+
+    let timeout_resp = parse_curl_output("", "", false, true)
+    assert timeout_resp.status == 0u16
+    assert timeout_resp.error.contains("timed out")
+
+    let err_resp = parse_curl_output("", "curl: (6) Could not resolve host", false, false)
+    assert err_resp.status == 0u16
+    assert err_resp.error.contains("Could not resolve")
+}
+
+pub layer RetryMockApi(move calls: std.sync.Shared<std.sync.Mutex<u64>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse { status: 200u16, body: "{\"data\":[]}", error: "" }
+    }
+
+    fn chat_completions(_base_url: str, _body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let count = std.sync.Shared.with_mutex(calls) { c =>
+            c += 1u64
+            c
+        }
+        if count == 1u64 {
+            HttpResponse { status: 429u16, body: "rate limited", error: "" }
+        } else if count == 2u64 {
+            HttpResponse { status: 503u16, body: "unavailable", error: "" }
+        } else {
+            HttpResponse { status: 200u16, body: "{\"ok\":true}", error: "" }
+        }
+    }
+}
+
+test "call_chat_with_retry retries 429 and 503 then succeeds" {
+    let counter = std.sync.Shared.new_mutex(0u64)
+    let counter_for_layer = counter.share()
+    defer std.sync.Shared.release_mutex(move counter)
+    provide { std.sys.Clock.Fixed, RetryMockApi(move counter_for_layer) } {
+        let resp = call_chat_with_retry(DEFAULT_BASE_URL, "{}", 30u64, 3u64)
+        assert resp.status == 200u16
+        assert resp.body == "{\"ok\":true}"
+    }
+    let final_count = std.sync.Shared.with_mutex(counter) { c => c }
+    assert final_count == 3u64
+}

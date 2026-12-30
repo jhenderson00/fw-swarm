@@ -1,0 +1,191 @@
+namespace fw_swarm
+
+pub fn generate_run_id() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall().ns
+    let secs = if ts < 0i64 { 0i64 } else { ts / 1000000000i64 }
+    let sub = if ts < 0i64 { 0i64 } else { (ts % 1000000000i64) / 1000000i64 }
+    "run-${secs}-${sub}"
+}
+
+pub fn run_swarm(
+    spec: SwarmSpec,
+    base_url_override: str,
+    model_override: str,
+    max_parallel_override: u64,
+    max_turns_override: u64,
+    timeout_sec_override: u64,
+    state_dir_override: str,
+) -> RunSummary needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { SwarmError } {
+    if spec.tasks.is_empty() {
+        fail swarm_err("bad_args", "swarm spec contains no tasks")
+    }
+    let base_url = if !base_url_override.trim().is_empty() {
+        normalize_base_url(base_url_override)
+    } else {
+        normalize_base_url(spec.base_url)
+    }
+    let timeout_sec = if timeout_sec_override > 0u64 {
+        timeout_sec_override
+    } else if spec.timeout_sec > 0u64 {
+        spec.timeout_sec
+    } else {
+        DEFAULT_TIMEOUT_SEC
+    }
+    let max_turns = if max_turns_override > 0u64 {
+        max_turns_override
+    } else if spec.max_turns > 0u64 {
+        spec.max_turns
+    } else {
+        DEFAULT_MAX_TURNS
+    }
+    let max_parallel = if max_parallel_override > 0u64 {
+        max_parallel_override
+    } else if spec.max_parallel > 0u64 {
+        spec.max_parallel
+    } else {
+        DEFAULT_MAX_PARALLEL
+    }
+    let state_dir = if !state_dir_override.trim().is_empty() {
+        state_dir_override.trim()
+    } else if !spec.state_dir.trim().is_empty() {
+        spec.state_dir.trim()
+    } else {
+        DEFAULT_STATE_DIR
+    }
+    let run_id = if !spec.run_id.trim().is_empty() {
+        sanitize_id(spec.run_id.trim())
+    } else {
+        generate_run_id()
+    }
+    let model = if !model_override.trim().is_empty() {
+        model_override.trim()
+    } else if !spec.model.trim().is_empty() {
+        spec.model.trim()
+    } else {
+        fetch_and_resolve_model(base_url, timeout_sec)?.model
+    }
+
+    let n = spec.tasks.len()
+    let eff_par = if max_parallel == 0u64 { 1u64 } else { max_parallel }
+    let results = std.tasks.for_n_bounded<WorkerResult>(n, eff_par) { idx =>
+        let task = spec.tasks[idx].clone()
+        run_worker(run_id, task, base_url, model, max_turns, timeout_sec, state_dir)
+    }
+
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    let total_usage = UsageSummary {}
+    for r in results {
+        if r.status == "done" {
+            succeeded += 1u64
+        } else {
+            failed += 1u64
+        }
+        total_usage = usage_add(total_usage, r.usage)
+    }
+    let summary = RunSummary {
+        run_id: run_id.clone(),
+        base_url,
+        model,
+        total_workers: n,
+        succeeded,
+        failed,
+        total_usage,
+        workers: results,
+    }
+    let run_dir = std.path.join_in(std.path.PathFlavor.Posix, state_dir, run_id)
+    try {
+        std.sys.Fs.make_dir_all(run_dir)?
+        std.sys.write_text(
+            std.path.join_in(std.path.PathFlavor.Posix, run_dir, "run-summary.json"),
+            std.json.encode(summary),
+        )?
+    } catch { _ => () }
+    summary
+}
+
+pub fn load_status(state_dir: str, run_id: str) -> StatusReport needs { std.sys.Fs } fails { SwarmError } {
+    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
+    let f = std.path.PathFlavor.Posix
+    let run_dir = std.path.join_in(f, eff_state, sanitize_id(run_id))
+    let entries = std.sys.Fs.list(run_dir) catch {
+        e => { fail swarm_err("not_found", "run directory not found: ${e.path}") }
+    }
+    let workers: Vec<WorkerResult> = []
+    for ent in entries {
+        if ent.kind is .Dir {
+            let res_path = std.path.join_in(f, std.path.join_in(f, run_dir, ent.name), "result.json")
+            let text = std.sys.Fs.read_text(res_path) catch { _ => { continue } }
+            match try { std.json.decode<WorkerResult>(text)? } {
+                .Ok(r) => workers.push(r),
+                .Err(_) => (),
+            }
+        }
+    }
+    StatusReport { run_id: run_id.clone(), workers }
+}
+
+pub fn load_diff(state_dir: str, run_id: str, worker_name: str) -> DiffReport needs { std.sys.Fs, std.sys.Process } fails { SwarmError } {
+    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
+    let wdir = worker_dir(eff_state, run_id, worker_name)
+    let f = std.path.PathFlavor.Posix
+    let meta_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "meta.json")) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err("not_found", "could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { fail swarm_err("bad_json", "invalid UTF-8 in meta.json") }
+    }
+    let meta = std.json.decode<WorkerMeta>(meta_text) catch {
+        e => { fail swarm_err("bad_json", "invalid meta.json: ${e.format()}") }
+    }
+    if meta.mode != "worktree" {
+        return DiffReport {
+            run_id: run_id.clone(),
+            worker: worker_name.clone(),
+            branch: "",
+            workspace: meta.workspace,
+            diff_stat: "",
+            patch: "",
+        }
+    }
+    DiffReport {
+        run_id: run_id.clone(),
+        worker: worker_name.clone(),
+        branch: meta.branch,
+        workspace: meta.workspace.clone(),
+        diff_stat: git_diff_stat(meta.workspace),
+        patch: git_diff_patch(meta.workspace),
+    }
+}
+
+pub fn cleanup_run(state_dir: str, run_id: str, only_worker: str) -> CleanupReport needs { std.sys.Fs, std.sys.Process } fails { SwarmError } {
+    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
+    let f = std.path.PathFlavor.Posix
+    let run_dir = std.path.join_in(f, eff_state, sanitize_id(run_id))
+    let entries = std.sys.Fs.list(run_dir) catch {
+        e => { fail swarm_err("not_found", "run directory not found: ${e.path}") }
+    }
+    let removed: Vec<str> = []
+    let errors: Vec<str> = []
+    for ent in entries {
+        if !(ent.kind is .Dir) {
+            continue
+        }
+        if !only_worker.is_empty() && ent.name != sanitize_id(only_worker) {
+            continue
+        }
+        let wdir = std.path.join_in(f, run_dir, ent.name)
+        let meta_path = std.path.join_in(f, wdir, "meta.json")
+        let meta_text = std.sys.Fs.read_text(meta_path) catch { _ => { continue } }
+        let meta = match try { std.json.decode<WorkerMeta>(meta_text)? } {
+            .Ok(m) => m,
+            .Err(_) => { continue },
+        }
+        if meta.mode == "worktree" {
+            let rm_res = try { remove_worktree(meta.repo, meta.workspace, meta.branch)? }
+            match rm_res {
+                .Ok(_) => removed.push(meta.name),
+                .Err(e) => errors.push("${meta.name}: ${format_error(e)}"),
+            }
+        }
+    }
+    CleanupReport { run_id: run_id.clone(), removed, errors }
+}

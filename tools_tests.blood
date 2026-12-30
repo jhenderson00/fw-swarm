@@ -1,0 +1,97 @@
+namespace fw_swarm
+
+test "resolve_confined_path allows relative paths and rejects escapes" {
+    let root = "/tmp/fw-swarm-test-root"
+    let ok1 = resolve_confined_path(root, "src/lib.rs")?
+    assert ok1 == "/tmp/fw-swarm-test-root/src/lib.rs"
+
+    let ok2 = resolve_confined_path(root, ".")?
+    assert ok2 == "/tmp/fw-swarm-test-root"
+
+    let esc1 = try { resolve_confined_path(root, "../outside.txt")? }
+    assert esc1.is_err()
+
+    let esc2 = try { resolve_confined_path(root, "src/../../outside.txt")? }
+    assert esc2.is_err()
+
+    let esc3 = try { resolve_confined_path(root, "/etc/passwd")? }
+    assert esc3.is_err()
+
+    let nul = try { resolve_confined_path(root, "a\0b")? }
+    assert nul.is_err()
+}
+
+test "tool_schemas_json gates write tools by mode" {
+    let ro = tool_schemas_json("read-only")
+    assert ro.contains("\"read_file\"")
+    assert ro.contains("\"list_files\"")
+    assert ro.contains("\"grep\"")
+    assert ro.contains("\"finish\"")
+    assert !ro.contains("\"write_file\"")
+    assert !ro.contains("\"edit_file\"")
+    assert !ro.contains("\"run_bash\"")
+
+    let wt = tool_schemas_json("worktree")
+    assert wt.contains("\"write_file\"")
+    assert wt.contains("\"edit_file\"")
+    assert wt.contains("\"run_bash\"")
+}
+
+test "read-only mode blocks write_file, edit_file, and run_bash" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-ro-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, root, "hello.txt"), "hi there\n")?
+
+        let rd = execute_tool("read-only", root, "read_file", "{\"path\":\"hello.txt\"}")
+        assert !rd.is_error
+        assert rd.output.contains("hi there")
+
+        let ls = execute_tool("read-only", root, "list_files", "{}")
+        assert !ls.is_error
+        assert ls.output.contains("hello.txt")
+
+        let gr = execute_tool("read-only", root, "grep", "{\"pattern\":\"there\"}")
+        assert !gr.is_error
+        assert gr.output.contains("hello.txt")
+
+        let wf = execute_tool("read-only", root, "write_file", "{\"path\":\"x.txt\",\"content\":\"no\"}")
+        assert wf.is_error
+        assert wf.output.contains("disabled in read-only")
+
+        let ef = execute_tool("read-only", root, "edit_file", "{\"path\":\"hello.txt\",\"target\":\"hi\",\"replacement\":\"bye\"}")
+        assert ef.is_error
+        assert ef.output.contains("disabled in read-only")
+
+        let rb = execute_tool("read-only", root, "run_bash", "{\"command\":\"echo nope\"}")
+        assert rb.is_error
+        assert rb.output.contains("disabled in read-only")
+    }
+}
+
+test "worktree mode executes write, edit, and bash safely inside workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-wt-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+
+        let wf = execute_tool("worktree", root, "write_file", "{\"path\":\"sub/note.txt\",\"content\":\"alpha beta\\n\"}")
+        assert !wf.is_error
+
+        let ef = execute_tool("worktree", root, "edit_file", "{\"path\":\"sub/note.txt\",\"target\":\"beta\",\"replacement\":\"gamma\"}")
+        assert !ef.is_error
+
+        let rd = execute_tool("worktree", root, "read_file", "{\"path\":\"sub/note.txt\"}")
+        assert !rd.is_error
+        assert rd.output == "alpha gamma\n"
+
+        let rb = execute_tool("worktree", root, "run_bash", "{\"command\":\"cat sub/note.txt\"}")
+        assert !rb.is_error
+        assert rb.output.contains("alpha gamma")
+
+        let esc = execute_tool("worktree", root, "write_file", "{\"path\":\"../escape.txt\",\"content\":\"nope\"}")
+        assert esc.is_error
+        assert esc.output.contains("escapes workspace root")
+    }
+}

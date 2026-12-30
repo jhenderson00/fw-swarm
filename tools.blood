@@ -1,0 +1,293 @@
+namespace fw_swarm
+
+pub struct ToolOutcome {
+    pub output: str
+    pub is_error: bool
+    pub finished: bool
+    pub finish_summary: str
+}
+
+pub fn tool_ok(move output: str) -> ToolOutcome {
+    ToolOutcome { output, is_error: false, finished: false, finish_summary: "" }
+}
+
+pub fn tool_err(message: str) -> ToolOutcome {
+    ToolOutcome { output: "ERROR: ${message}", is_error: true, finished: false, finish_summary: "" }
+}
+
+pub fn tool_finish(move summary: str) -> ToolOutcome {
+    ToolOutcome { output: "finished", is_error: false, finished: true, finish_summary: summary }
+}
+
+/// Returns OpenAI Chat Completions `tools` JSON array for the given worker mode.
+pub fn tool_schemas_json(mode: str) -> str {
+    let read_only = mode != "worktree"
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    // read_file
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file relative to the workspace root.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path.\"},\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-based start line.\"},\"end_line\":{\"type\":\"integer\",\"description\":\"Optional 1-based inclusive end line.\"}},\"required\":[\"path\"]}}}")
+    // list_files
+    b.push_str(",")
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files and directories under a workspace-relative directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative directory path (defaults to '.').\"}}}}}")
+    // grep
+    b.push_str(",")
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"grep\",\"description\":\"Search files for a literal or regex pattern under a workspace-relative directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Pattern to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace-relative path (defaults to '.').\"}},\"required\":[\"pattern\"]}}}")
+    if !read_only {
+        // write_file
+        b.push_str(",")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Create or overwrite a UTF-8 text file inside the workspace.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file contents to write.\"}},\"required\":[\"path\",\"content\"]}}}")
+        // edit_file
+        b.push_str(",")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace an exact substring inside a workspace file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"target\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"replacement\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"path\",\"target\",\"replacement\"]}}}")
+        // run_bash
+        b.push_str(",")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"run_bash\",\"description\":\"Execute a shell command with cwd pinned to the workspace worktree.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Optional timeout in seconds (default 60).\"}},\"required\":[\"command\"]}}}")
+    }
+    // finish
+    b.push_str(",")
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"finish\",\"description\":\"Complete the task and return a concise summary with evidence.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\",\"description\":\"Concise final summary and evidence.\"}},\"required\":[\"summary\"]}}}")
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+/// Strictly confines `rel_path` within `workspace_root`.
+/// Rejects empty paths, NUL bytes, absolute paths outside the root, and any `..` escape.
+pub fn resolve_confined_path(workspace_root: str, rel_path: str) -> str fails { SwarmError } {
+    if workspace_root.is_empty() {
+        fail swarm_err("tool", "workspace root is empty")
+    }
+    if rel_path.contains("\0") {
+        fail swarm_err("tool", "path contains NUL byte")
+    }
+    let norm_root = std.path.normalize(workspace_root)
+    let cleaned_rel = if rel_path.trim().is_empty() { "." } else { rel_path.trim() }
+    let flavor = std.path.PathFlavor.Posix
+    let joined = if std.path.is_abs_in(flavor, cleaned_rel) {
+        std.path.normalize_in(flavor, cleaned_rel)
+    } else {
+        std.path.normalize_in(flavor, std.path.join_in(flavor, norm_root, cleaned_rel))
+    }
+    if joined == norm_root || std.path.is_under_in(flavor, joined, norm_root) {
+        return joined
+    }
+    fail swarm_err("tool", "path escapes workspace root: ${rel_path}")
+}
+
+priv fn exec_read_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
+    let rel = args_cur.opt_str("path") catch { _ => .None } ?? ""
+    if rel.is_empty() {
+        return tool_err("read_file requires 'path'")
+    }
+    let full = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind, path } => { return tool_err("could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { return tool_err("could not read ${rel}: invalid UTF-8") }
+    }
+    let start_line = (args_cur.opt_u64("start_line") catch { _ => .None }) ?? 1u64
+    let end_line = (args_cur.opt_u64("end_line") catch { _ => .None }) ?? 0u64
+    if start_line <= 1u64 && end_line == 0u64 {
+        return tool_ok(truncate_text(text, TOOL_OUTPUT_MAX_BYTES))
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.new()
+    let total = lines.len()
+    let lo = if start_line == 0u64 { 1u64 } else { start_line }
+    let hi = if end_line == 0u64 || end_line > total { total } else { end_line }
+    loop (line_no: u64 = lo) {
+        if line_no > hi || line_no > total { break }
+        let line = lines[line_no - 1u64]
+        out.push_u64(line_no)
+        out.push_str(": ")
+        out.push_str(line)
+        out.push_str("\n")
+        continue(line_no + 1u64)
+    }
+    tool_ok(truncate_text(out.to_str() ?? "", TOOL_OUTPUT_MAX_BYTES))
+}
+
+priv fn exec_list_files(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
+    let rel = args_cur.opt_str("path") catch { _ => .None } ?? "."
+    let full = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let entries = try { std.sys.Fs.list(full)? } catch {
+        e => { return tool_err("could not list ${rel}: ${e.path}") }
+    }
+    let out = std.bytes.Bytes.new()
+    for ent in entries {
+        if ent.name == ".git" {
+            continue
+        }
+        let suffix = match ent.kind {
+            .Dir => "/",
+            .Symlink => "@",
+            _ => "",
+        }
+        out.push_str(ent.name)
+        out.push_str(suffix)
+        out.push_str("\n")
+    }
+    tool_ok(truncate_text(out.to_str() ?? "", TOOL_OUTPUT_MAX_BYTES))
+}
+
+priv fn exec_grep(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Process } {
+    let pattern = args_cur.opt_str("pattern") catch { _ => .None } ?? ""
+    if pattern.is_empty() {
+        return tool_err("grep requires 'pattern'")
+    }
+    let rel = args_cur.opt_str("path") catch { _ => .None } ?? "."
+    let full = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let cmd = std.sys.command("grep")
+    std.sys.arg(mut cmd, "-rnE")
+    std.sys.arg(mut cmd, "--exclude-dir=.git")
+    std.sys.arg(mut cmd, "--exclude-dir=node_modules")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, pattern)
+    std.sys.arg(mut cmd, full)
+    std.sys.timeout(mut cmd, 30000000000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => { return tool_err("grep failed: ${e.path}") }
+    }
+    if out.timed_out {
+        return tool_err("grep timed out")
+    }
+    let code = exit_code_of(out.status)
+    if code == 1i32 && out.stdout.is_empty() {
+        return tool_ok("(no matches)")
+    }
+    if code != 0i32 && code != 1i32 {
+        return tool_err("grep exited ${code}: ${out.stderr}")
+    }
+    tool_ok(truncate_text(out.stdout, TOOL_OUTPUT_MAX_BYTES))
+}
+
+priv fn exec_write_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
+    let rel = args_cur.opt_str("path") catch { _ => .None } ?? ""
+    if rel.is_empty() {
+        return tool_err("write_file requires 'path'")
+    }
+    let content = args_cur.opt_str("content") catch { _ => .None } ?? ""
+    let full = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    match try { std.path.parent_in(std.path.PathFlavor.Posix, full)? } {
+        .Ok(parent) => {
+            if !parent.is_empty() && parent != "/" {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    e => { return tool_err("could not create parent dir: ${e.path}") }
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    try { std.sys.write_text(full, content)? } catch {
+        e => { return tool_err("could not write ${rel}: ${e.path}") }
+    }
+    tool_ok("wrote ${content.len()} bytes to ${rel}")
+}
+
+priv fn exec_edit_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
+    let rel = args_cur.opt_str("path") catch { _ => .None } ?? ""
+    let target = args_cur.opt_str("target") catch { _ => .None } ?? ""
+    let replacement = args_cur.opt_str("replacement") catch { _ => .None } ?? ""
+    if rel.is_empty() || target.is_empty() {
+        return tool_err("edit_file requires 'path' and 'target'")
+    }
+    let full = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let original = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind, path } => { return tool_err("could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { return tool_err("could not read ${rel}: invalid UTF-8") }
+    }
+    if !original.contains(target) {
+        return tool_err("target text not found in ${rel}")
+    }
+    let updated = original.replace(target, replacement)
+    try { std.sys.write_text(full, updated)? } catch {
+        e => { return tool_err("could not write ${rel}: ${e.path}") }
+    }
+    tool_ok("edited ${rel}")
+}
+
+priv fn exec_run_bash(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Process } {
+    let command_str = args_cur.opt_str("command") catch { _ => .None } ?? ""
+    if command_str.is_empty() {
+        return tool_err("run_bash requires 'command'")
+    }
+    let timeout_sec = (args_cur.opt_u64("timeout_sec") catch { _ => .None }) ?? 60u64
+    let eff_timeout = if timeout_sec == 0u64 { 60u64 } else if timeout_sec > 300u64 { 300u64 } else { timeout_sec }
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command_str)
+    std.sys.in_dir(mut cmd, workspace)
+    std.sys.timeout(mut cmd, eff_timeout * 1000000000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => { return tool_err("bash execution failed: ${e.path}") }
+    }
+    let code = exit_code_of(out.status)
+    let combined = "exit_code: $code"
+    if out.timed_out {
+        combined.push(" (timed out after ${eff_timeout}s)")
+    }
+    if !out.stdout.is_empty() {
+        combined.push("\nstdout:\n")
+        combined.push(out.stdout)
+    }
+    if !out.stderr.is_empty() {
+        combined.push("\nstderr:\n")
+        combined.push(out.stderr)
+    }
+    ToolOutcome {
+        output: truncate_text(combined, TOOL_OUTPUT_MAX_BYTES),
+        is_error: out.timed_out || code != 0i32,
+        finished: false,
+        finish_summary: "",
+    }
+}
+
+pub fn execute_tool(
+    mode: str,
+    workspace: str,
+    tool_name: str,
+    args_json: str,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
+    let read_only = mode != "worktree"
+    let raw_args = if args_json.trim().is_empty() { "{}" } else { args_json }
+    let args_cur = std.json.Cursor.new(raw_args)
+    match tool_name {
+        "read_file" => exec_read_file(workspace, args_cur),
+        "list_files" => exec_list_files(workspace, args_cur),
+        "grep" => exec_grep(workspace, args_cur),
+        "write_file" => {
+            if read_only {
+                tool_err("write_file is disabled in read-only mode")
+            } else {
+                exec_write_file(workspace, args_cur)
+            }
+        },
+        "edit_file" => {
+            if read_only {
+                tool_err("edit_file is disabled in read-only mode")
+            } else {
+                exec_edit_file(workspace, args_cur)
+            }
+        },
+        "run_bash" => {
+            if read_only {
+                tool_err("run_bash is disabled in read-only mode")
+            } else {
+                exec_run_bash(workspace, args_cur)
+            }
+        },
+        "finish" => {
+            let summary = args_cur.opt_str("summary") catch { _ => .None } ?? ""
+            tool_finish(summary)
+        },
+        _ => tool_err("unknown tool: ${tool_name}"),
+    }
+}
