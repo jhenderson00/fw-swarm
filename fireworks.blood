@@ -96,12 +96,71 @@ priv fn build_curl_base_command(eff_timeout: u64, budget_pad_sec: u64) -> std.sy
     cmd
 }
 
-priv fn is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+priv fn is_ascii_eol(b: u8) -> bool {
+    b == '\n' || b == '\r'
 }
 
-/// Parses `curl -w "\n%{http_code}"` output using an O(1) backward scan from the end
-/// of stdout, avoiding full-body intermediate clones.
+/// Parse an HTTP `Retry-After` header value in numeric seconds (integer or decimal ceiling).
+/// Non-numeric values (such as HTTP-date strings) return `0u64` and fall back to backoff.
+priv fn parse_retry_after_header_sec(raw: str) -> u64 {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 0u64
+    }
+    let int_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow => .Some(MAX_RETRY_AFTER_MS / 1000u64)
+    }
+    match int_opt {
+        .Some(sec) => { return sec },
+        .None => (),
+    }
+    let dot_opt: Option<u64> = try { .Some(s.find(".")?) } catch { NotFound => .None }
+    match dot_opt {
+        .Some(dot) => {
+            let whole_str = s[0..dot].clone()
+            let frac_str = s[dot + 1u64..s.len()].clone()
+            if whole_str.is_empty() || frac_str.is_empty() || !is_all_digits(whole_str) || !is_all_digits(frac_str) {
+                return 0u64
+            }
+            let whole = try {
+                std.num.parse_u64(whole_str)?
+            } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow => MAX_RETRY_AFTER_MS / 1000u64
+            }
+            let has_nonzero_frac = loop (i: u64 = 0u64) {
+                if i >= frac_str.len() { break false }
+                if frac_str.byte(i) != '0' { break true }
+                continue(i + 1u64)
+            }
+            if has_nonzero_frac { whole + 1u64 } else { whole }
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn parse_curl_trailer(trailer: str) -> (u16, u64) {
+    let tab_opt: Option<u64> = try { .Some(trailer.find("\t")?) } catch { NotFound => .None }
+    match tab_opt {
+        .Some(tab_pos) => {
+            let status_part = trailer[0..tab_pos].trim()
+            let retry_part = trailer[tab_pos + 1u64..trailer.len()].trim()
+            let code = std.num.parse_u16(status_part) ?? 0u16
+            let ra_sec = parse_retry_after_header_sec(retry_part)
+            (code, ra_sec)
+        },
+        .None => {
+            let code = std.num.parse_u16(trailer.trim()) ?? 0u16
+            (code, 0u64)
+        },
+    }
+}
+
+/// Parses `curl -w "\n%{http_code}\t%header{retry-after}"` (and legacy `"\n%{http_code}"`)
+/// output using an O(1) backward scan from the end of stdout, avoiding full-body intermediate clones.
 priv fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, timed_out: bool) -> HttpResponse {
     if timed_out {
         return HttpResponse { status: 0u16, body: "", error: "curl request timed out" }
@@ -113,13 +172,13 @@ priv fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, time
     }
     let end = raw_stdout.len()
     loop (e: u64 = end) {
-        if e == 0u64 || !is_ascii_ws(raw_stdout.byte(e - 1u64)) {
+        if e == 0u64 || !is_ascii_eol(raw_stdout.byte(e - 1u64)) {
             end = e
             break
         }
         continue(e - 1u64)
     }
-    // Scan backwards from `end` to find the last newline separating body and HTTP status code.
+    // Scan backwards from `end` to find the last newline separating body and curl trailer.
     let last_nl: Option<u64> = .None
     loop (i: u64 = end) {
         if i == 0u64 { break }
@@ -132,17 +191,17 @@ priv fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, time
     }
     match last_nl {
         .Some(pos) => {
-            let status_view: view str = raw_stdout[pos + 1u64..end]
-            let code = std.num.parse_u16(status_view.trim()) ?? 0u16
+            let trailer = raw_stdout[pos + 1u64..end].clone()
+            let (code, ra_sec) = parse_curl_trailer(trailer)
             let body = raw_stdout[0..pos].clone()
             let err_msg = if code == 0u16 { "missing HTTP status code from curl" } else { "" }
-            HttpResponse { status: code, body, error: err_msg }
+            HttpResponse { status: code, body, error: err_msg, retry_after_sec: ra_sec }
         },
         .None => {
-            let code_view: view str = raw_stdout[0..end]
-            let code = std.num.parse_u16(code_view.trim()) ?? 0u16
+            let trailer = raw_stdout[0..end].clone()
+            let (code, ra_sec) = parse_curl_trailer(trailer)
             if code >= 100u16 && code <= 599u16 {
-                HttpResponse { status: code, body: "", error: "" }
+                HttpResponse { status: code, body: "", error: "", retry_after_sec: ra_sec }
             } else {
                 HttpResponse { status: 0u16, body: raw_stdout.clone(), error: "could not parse HTTP status from curl" }
             }
@@ -294,7 +353,7 @@ pub fn curl_get_models(
         std.sys.arg(mut cmd, "-")
     }
     std.sys.arg(mut cmd, "-w")
-    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "\n%{http_code}\t%header{retry-after}")
     std.sys.arg(mut cmd, url)
     if !auth_cfg.is_empty() {
         run_curl_with_stdin(cmd, auth_cfg)
@@ -353,7 +412,7 @@ pub fn curl_post_chat(
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, "@-")
     std.sys.arg(mut cmd, "-w")
-    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "\n%{http_code}\t%header{retry-after}")
     std.sys.arg(mut cmd, url)
     run_curl_with_stdin(cmd, body_json)
 }
@@ -383,6 +442,15 @@ pub fn is_model_not_found_response(resp: HttpResponse) -> bool {
     false
 }
 
+priv fn retry_after_sec_to_ms(sec: u64) -> u64 {
+    let max_sec = MAX_RETRY_AFTER_MS / 1000u64
+    if sec >= max_sec {
+        MAX_RETRY_AFTER_MS
+    } else {
+        sec * 1000u64
+    }
+}
+
 /// Extract optional numeric `retry_after` (in seconds) from a JSON error payload.
 priv fn parse_retry_after_ms(body: str) -> Option<u64> {
     if body.is_empty() {
@@ -393,8 +461,7 @@ priv fn parse_retry_after_ms(body: str) -> Option<u64> {
     match top_u {
         .Some(sec) => {
             if sec > 0u64 {
-                let ms = sec * 1000u64
-                return .Some(if ms > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { ms })
+                return .Some(retry_after_sec_to_ms(sec))
             }
         },
         .None => (),
@@ -406,8 +473,7 @@ priv fn parse_retry_after_ms(body: str) -> Option<u64> {
             match nested_u {
                 .Some(sec) => {
                     if sec > 0u64 {
-                        let ms = sec * 1000u64
-                        return .Some(if ms > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { ms })
+                        return .Some(retry_after_sec_to_ms(sec))
                     }
                 },
                 .None => (),
@@ -418,7 +484,7 @@ priv fn parse_retry_after_ms(body: str) -> Option<u64> {
     .None
 }
 
-priv fn compute_backoff_ms(attempt: u64, clock_now_ns: u64, body: str) -> u64 {
+priv fn compute_backoff_ms(attempt: u64, clock_now_ns: u64, body: str, retry_after_sec: u64) -> u64 {
     let shift = if attempt < MAX_RETRY_SHIFT { attempt } else { MAX_RETRY_SHIFT }
     let raw_ms = 500u64 * (1u64 << shift)
     let base_ms = if raw_ms > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { raw_ms }
@@ -426,10 +492,16 @@ priv fn compute_backoff_ms(attempt: u64, clock_now_ns: u64, body: str) -> u64 {
     let mixed = (clock_now_ns ^ (clock_now_ns >> 17u64)) ^ std.u64.wrapping_mul(attempt + 1u64, 2654435761u64)
     let pct = 500u64 + (mixed % 1001u64)
     let jittered = (base_ms * pct) / 1000u64
-    let backoff = if jittered == 0u64 { 1u64 } else { jittered }
+    let eff = if jittered == 0u64 { 1u64 } else { jittered }
+    if retry_after_sec > 0u64 {
+        let hdr_ms = retry_after_sec_to_ms(retry_after_sec)
+        if hdr_ms > eff {
+            eff = hdr_ms
+        }
+    }
     match parse_retry_after_ms(body) {
-        .Some(ra_ms) => if ra_ms > backoff { ra_ms } else { backoff },
-        .None => backoff,
+        .Some(ra_ms) => if ra_ms > eff { ra_ms } else { eff },
+        .None => eff,
     }
 }
 
@@ -460,7 +532,7 @@ pub fn call_chat_with_retry_budget(
             return resp
         }
         let after_now = std.sys.Clock.now()
-        let sleep_ms = compute_backoff_ms(attempt, after_now, resp.body)
+        let sleep_ms = compute_backoff_ms(attempt, after_now, resp.body, resp.retry_after_sec)
         if deadline_ns > 0u64 {
             if after_now >= deadline_ns {
                 return resp
@@ -879,9 +951,9 @@ priv struct RankedCandidate {
 }
 
 priv fn classify_source(lower_id: str) -> SourceKind {
-    if lower_id.starts_with("accounts/fireworks/models/") || lower_id.contains("/models/") {
+    if is_model_id_lower(lower_id) {
         .Models
-    } else if lower_id.starts_with("accounts/fireworks/routers/") || lower_id.contains("/routers/") {
+    } else if is_router_id_lower(lower_id) {
         .Routers
     } else {
         .Other
@@ -908,50 +980,6 @@ priv fn split_hyphen_tokens(s: str) -> Vec<str> {
         continue(i + 1u64)
     }
     out
-}
-
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
-}
-
-priv fn is_ascii_lower(b: u8) -> bool {
-    b >= 'a' && b <= 'z'
-}
-
-priv fn is_all_digits(s: str) -> bool {
-    let n = s.len()
-    if n == 0u64 {
-        return false
-    }
-    loop (i: u64 = 0u64) {
-        if i >= n { break true }
-        if !is_ascii_digit(s.byte(i)) { break false }
-        continue(i + 1u64)
-    }
-}
-
-priv fn is_valid_speed_tag(tag: str) -> bool {
-    let n = tag.len()
-    if n == 0u64 {
-        return false
-    }
-    if tag.byte(0u64) == '-' || tag.byte(n - 1u64) == '-' {
-        return false
-    }
-    let prev_dash = false
-    loop (i: u64 = 0u64) {
-        if i >= n { break true }
-        let b = tag.byte(i)
-        if b == '-' {
-            if prev_dash { break false }
-            prev_dash = true
-        } else if is_ascii_lower(b) || is_ascii_digit(b) {
-            prev_dash = false
-        } else {
-            break false
-        }
-        continue(i + 1u64)
-    }
 }
 
 priv fn is_literal_model_id(trimmed: str, lower: str) -> bool {
@@ -1008,87 +1036,6 @@ priv fn parse_model_spec(raw_spec: str) -> ParsedSpec fails { SwarmError } {
             .Query { family: lower, speed: "", standard_only: false }
         },
     }
-}
-
-priv fn is_size_or_quant_token(tok: str) -> bool {
-    let n = tok.len()
-    if n < 2u64 {
-        return false
-    }
-    // e.g. `8b`, `30b`, `120b`, `2p4t`, `a3b`, `a95b`, `nvfp4`, `fp8`, `bf16`
-    let last = tok.byte(n - 1u64)
-    if (last == 'b' || last == 't') && is_ascii_digit(tok.byte(0u64)) {
-        return true
-    }
-    if tok.byte(0u64) == 'a' && last == 'b' && n >= 3u64 && is_ascii_digit(tok.byte(1u64)) {
-        return true
-    }
-    tok.starts_with("nvfp") || tok.starts_with("fp") || tok.starts_with("bf") || tok.starts_with("int")
-}
-
-/// Extract `(base_model_short_name, speed)` from any Fireworks model or router ID.
-/// Direct `models/` entries return `"standard"`; `auto`/`firerouter/auto` return `"auto"`;
-/// `routers/` entries recognize `-flex-spot`, `-us-spot`, `-ultrafast`, `-fast`, `-flex`,
-/// `-spot`, `-us`, prefix `spot-`, and any future dynamic `-<tag>` suffix.
-pub fn extract_base_model_and_speed(id: str) -> (str, str) {
-    let trimmed = id.trim()
-    let lower = std.text.ascii_lower_str(trimmed)
-    if lower == "auto" || lower == "firerouter/auto" {
-        return (trimmed.clone(), "auto")
-    }
-    let short = canonical_model_short_name(trimmed)
-    let short_lower = std.text.ascii_lower_str(short)
-    let src = classify_source(lower)
-    if !(src is .Routers) {
-        return (short, "standard")
-    }
-    let n = short.len()
-    if short_lower.ends_with("-flex-spot") && n > 10u64 {
-        return (short[0..n - 10u64].clone(), "flex-spot")
-    }
-    if short_lower.ends_with("-us-spot") && n > 8u64 {
-        return (short[0..n - 8u64].clone(), "us-spot")
-    }
-    if short_lower.ends_with("-ultrafast") && n > 10u64 {
-        return (short[0..n - 10u64].clone(), "ultrafast")
-    }
-    if short_lower.ends_with("-fast") && n > 5u64 {
-        return (short[0..n - 5u64].clone(), "fast")
-    }
-    if short_lower.ends_with("-flex") && n > 5u64 {
-        return (short[0..n - 5u64].clone(), "flex")
-    }
-    if short_lower.ends_with("-spot") && n > 5u64 {
-        return (short[0..n - 5u64].clone(), "spot")
-    }
-    if short_lower.ends_with("-us") && n > 3u64 {
-        return (short[0..n - 3u64].clone(), "us")
-    }
-    if short_lower.starts_with("spot-") && n > 5u64 {
-        return (short[5u64..n].clone(), "spot")
-    }
-    // Dynamic fallback for future `-<tag>` router suffixes (e.g. `routers/future-x9-turbo`).
-    let last_dash: Option<u64> = .None
-    loop (i: u64 = n) {
-        if i == 0u64 { break }
-        if short.byte(i - 1u64) == '-' {
-            last_dash = .Some(i - 1u64)
-            break
-        }
-        continue(i - 1u64)
-    }
-    match last_dash {
-        .Some(pos) => {
-            if pos > 0u64 && pos + 1u64 < n {
-                let tail = short_lower[pos + 1u64..n].clone()
-                if !is_all_digits(tail) && !is_size_or_quant_token(tail) && is_valid_speed_tag(tail) {
-                    return (short[0..pos].clone(), tail)
-                }
-            }
-        },
-        .None => (),
-    }
-    (short, "router")
 }
 
 priv fn has_excluded_name_token(tokens: [str]) -> bool {
@@ -1411,7 +1358,7 @@ priv fn match_router_tag(short_lower: str, detected_speed: str, tag: str) -> Opt
     }
     let infix = "-${tag}-"
     if short_lower.contains(infix) {
-        let (base_name, _) = extract_base_model_and_speed("accounts/fireworks/routers/${short_lower}")
+        let base_name = extract_model_base_short("accounts/fireworks/routers/${short_lower}")
         return .Some((1u64, std.text.ascii_lower_str(base_name)))
     }
     .None
@@ -1453,7 +1400,69 @@ priv fn compare_ranked_candidates(a: RankedCandidate, b: RankedCandidate) -> Ord
     std.text.cmp(a.id, b.id)
 }
 
-priv fn finalize_ranked(mut ranked: Vec<RankedCandidate>, err_msg: str) -> ModelResolution fails { SwarmError } {
+priv fn speed_sort_order(speed: str) -> u64 {
+    if speed == "standard" { 0u64 }
+    else if speed == "fast" { 1u64 }
+    else if speed == "ultrafast" { 2u64 }
+    else if speed == "flex" { 3u64 }
+    else if speed == "spot" { 4u64 }
+    else if speed == "flex-spot" { 5u64 }
+    else if speed == "us" { 6u64 }
+    else if speed == "us-spot" { 7u64 }
+    else if speed == "auto" { 8u64 }
+    else { 9u64 }
+}
+
+priv fn sort_speeds(mut speeds: Vec<str>) {
+    speeds.sort_by(|a, b| {
+        let oa = speed_sort_order(a)
+        let ob = speed_sort_order(b)
+        if oa < ob {
+            .Less
+        } else if oa > ob {
+            .Greater
+        } else {
+            std.text.cmp(a, b)
+        }
+    })
+}
+
+priv fn available_speeds_for_resolved_id(entries: [ModelEntry], resolved_id: str) -> Vec<str> {
+    let q = resolved_id.trim()
+    if q.is_empty() {
+        return []
+    }
+    let q_id_lower = std.text.ascii_lower_str(q)
+    let q_base_lower = std.text.ascii_lower_str(extract_model_base_short(q))
+    let speeds: Vec<str> = []
+    for entry in entries {
+        let lower_id = std.text.ascii_lower_str(entry.id)
+        let (base_name, spd) = extract_base_model_and_speed(entry.id)
+        let base_lower = std.text.ascii_lower_str(base_name)
+        if base_lower == q_base_lower || lower_id == q_id_lower {
+            push_unique_str(mut speeds, spd)
+        }
+    }
+    sort_speeds(mut speeds)
+    speeds
+}
+
+priv fn build_resolution(best: str, move candidates: Vec<str>, entries: [ModelEntry]) -> ModelResolution {
+    let (_, resolved_speed) = extract_base_model_and_speed(best)
+    let available_speeds = available_speeds_for_resolved_id(entries, best)
+    ModelResolution {
+        model: best.clone(),
+        candidates,
+        speed: resolved_speed,
+        available_speeds,
+    }
+}
+
+priv fn finalize_ranked(
+    mut ranked: Vec<RankedCandidate>,
+    entries: [ModelEntry],
+    err_msg: str,
+) -> ModelResolution fails { SwarmError } {
     if ranked.is_empty() {
         fail swarm_err(ERR_NO_MODEL, err_msg)
     }
@@ -1463,11 +1472,21 @@ priv fn finalize_ranked(mut ranked: Vec<RankedCandidate>, err_msg: str) -> Model
         candidates.push(item.id.clone())
     }
     let best = candidates[0u64].clone()
-    ModelResolution { model: best, candidates }
+    build_resolution(best, move candidates, entries)
 }
 
 priv fn created_u64(created: i64) -> u64 {
     if created > 0i64 { created.to_u64() } else { 0u64 }
+}
+
+priv fn classify_model_kind(lower_id: str) -> str {
+    if lower_id == "auto" || lower_id == "firerouter/auto" {
+        "auto"
+    } else if classify_source(lower_id) is .Routers {
+        "router"
+    } else {
+        "model"
+    }
 }
 
 /// Resolve a family + optional speed query against parsed `/models` entries.
@@ -1577,18 +1596,21 @@ priv fn resolve_query_entries(
     if !speed.is_empty() {
         return finalize_ranked(
             mut router_ranked,
+            entries,
             "no matching Fireworks router for '${family}@${speed}'",
         )?
     }
     if !model_ranked.is_empty() {
         return finalize_ranked(
             mut model_ranked,
+            entries,
             "no matching Fireworks model for '${family}'",
         )?
     }
     if !standard_only && allow_router_fallback && !router_ranked.is_empty() {
         return finalize_ranked(
             mut router_ranked,
+            entries,
             "no matching Fireworks model for '${family}'",
         )?
     }
@@ -1634,7 +1656,7 @@ priv fn resolve_strong_entries(entries: [ModelEntry]) -> ModelResolution fails {
             },
         })
     }
-    finalize_ranked(mut ranked, "no eligible Fireworks models found for '@strong'")?
+    finalize_ranked(mut ranked, entries, "no eligible Fireworks models found for '@strong'")?
 }
 
 priv fn resolve_auto_entries(entries: [ModelEntry]) -> ModelResolution fails { SwarmError } {
@@ -1673,7 +1695,7 @@ priv fn resolve_auto_entries(entries: [ModelEntry]) -> ModelResolution fails { S
         fail swarm_err(ERR_NO_MODEL, "no auto router or fallback deepseek-flash model found in Fireworks /models response")
     }
     let best = candidates[0u64].clone()
-    ModelResolution { model: best, candidates }
+    build_resolution(best, move candidates, entries)
 }
 
 /// Resolve any Fireworks model/router spec against a `/models` JSON response.
@@ -1684,7 +1706,26 @@ pub fn resolve_model_spec(models_json: str, spec: str) -> ModelResolution fails 
     match parsed {
         .Literal { id } => {
             let candidates: Vec<str> = [id.clone()]
-            ModelResolution { model: id, candidates }
+            let (_, resolved_speed) = extract_base_model_and_speed(id)
+            let available_speeds: Vec<str> = if models_json.trim().is_empty() {
+                []
+            } else {
+                let parsed_entries: Result<Vec<ModelEntry>, SwarmError> = try {
+                    .Ok(parse_models_entries(models_json)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match parsed_entries {
+                    .Ok(entries) => available_speeds_for_resolved_id(entries, id),
+                    .Err(_) => [],
+                }
+            }
+            ModelResolution {
+                model: id,
+                candidates,
+                speed: resolved_speed,
+                available_speeds,
+            }
         },
         .Auto => {
             let entries = parse_models_entries(models_json)?
@@ -1762,7 +1803,7 @@ pub fn switch_model_speed(models_json: str, current_model: str, new_speed: str) 
     if spd == "auto" {
         return resolve_auto_entries(entries)?
     }
-    let (base_name, _) = extract_base_model_and_speed(cur)
+    let base_name = extract_model_base_short(cur)
     let target_base = std.text.ascii_lower_str(base_name)
     let ranked: Vec<RankedCandidate> = []
 
@@ -1824,20 +1865,7 @@ pub fn switch_model_speed(models_json: str, current_model: str, new_speed: str) 
             }
         }
     }
-    finalize_ranked(mut ranked, "no '${spd}' speed tier found for model '${cur}'")?
-}
-
-priv fn speed_sort_order(speed: str) -> u64 {
-    if speed == "standard" { 0u64 }
-    else if speed == "fast" { 1u64 }
-    else if speed == "ultrafast" { 2u64 }
-    else if speed == "flex" { 3u64 }
-    else if speed == "spot" { 4u64 }
-    else if speed == "flex-spot" { 5u64 }
-    else if speed == "us" { 6u64 }
-    else if speed == "us-spot" { 7u64 }
-    else if speed == "auto" { 8u64 }
-    else { 9u64 }
+    finalize_ranked(mut ranked, entries, "no '${spd}' speed tier found for model '${cur}'")?
 }
 
 /// List all available speed tiers for a given model ID, short name, or family query.
@@ -1847,7 +1875,7 @@ pub fn list_speeds_for_model(models_json: str, model_query: str) -> Vec<str> fai
         fail swarm_err(ERR_BAD_ARGS, "model_query cannot be empty")
     }
     let entries = parse_models_entries(models_json)?
-    let (q_base, _) = extract_base_model_and_speed(q)
+    let q_base = extract_model_base_short(q)
     let q_lower = std.text.ascii_lower_str(q_base)
 
     let exact_speeds: Vec<str> = []
@@ -1868,17 +1896,7 @@ pub fn list_speeds_for_model(models_json: str, model_query: str) -> Vec<str> fai
         }
     }
     let speeds = if !exact_speeds.is_empty() { exact_speeds } else { family_speeds }
-    speeds.sort_by(|a, b| {
-        let oa = speed_sort_order(a)
-        let ob = speed_sort_order(b)
-        if oa < ob {
-            .Less
-        } else if oa > ob {
-            .Greater
-        } else {
-            std.text.cmp(a, b)
-        }
-    })
+    sort_speeds(mut speeds)
     speeds
 }
 
@@ -1896,7 +1914,13 @@ pub fn fetch_and_resolve_spec(
     match parsed {
         .Literal { id } => {
             let candidates: Vec<str> = [id.clone()]
-            return ModelResolution { model: id, candidates }
+            let (_, resolved_speed) = extract_base_model_and_speed(id)
+            return ModelResolution {
+                model: id,
+                candidates,
+                speed: resolved_speed,
+                available_speeds: [],
+            }
         },
         _ => (),
     }
@@ -1928,7 +1952,7 @@ pub fn fetch_models_filtered(
         fail swarm_err(ERR_BAD_ARGS, "invalid speed filter '${speed_filter}': expected [a-z0-9-]+")
     }
 
-    let models: Vec<str> = []
+    let info_entries: Vec<ModelInfo> = []
     for entry in entries {
         let lower_id = std.text.ascii_lower_str(entry.id)
         let short_lower = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
@@ -1956,13 +1980,27 @@ pub fn fetch_models_filtered(
                 continue
             }
         }
-        models.push(entry.id.clone())
+        info_entries.push(ModelInfo {
+            id: entry.id.clone(),
+            base_model: base_name,
+            kind: classify_model_kind(lower_id),
+            speed: detected_speed,
+            supports_chat: entry.supports_chat ?? true,
+            supports_tools: entry.supports_tools ?? true,
+            context_length: entry.context_length,
+            created: created_u64(entry.created),
+        })
     }
-    models.sort_by(|a, b| std.text.cmp(a, b))
+    info_entries.sort_by(|a, b| std.text.cmp(a.id, b.id))
+    let models: Vec<str> = []
+    for info in info_entries {
+        models.push(info.id.clone())
+    }
     ModelListReport {
         base_url: norm_url,
         total: models.len(),
         models,
+        entries: info_entries,
     }
 }
 

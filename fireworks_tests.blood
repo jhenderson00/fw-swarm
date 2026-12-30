@@ -996,9 +996,330 @@ test "fetch_models_filtered and fetch_models_list filter by family, speed, and t
     provide { FailoverMockApi(move log_for_layer) } {
         let all_models = fetch_models_list(DEFAULT_BASE_URL, "", 30u64)?
         assert all_models.total == 3u64
+        assert all_models.entries.len() == 3u64
         let only_kimi = fetch_models_filtered(DEFAULT_BASE_URL, "kimi", "standard", true, 30u64)?
         assert only_kimi.total == 2u64
         assert only_kimi.models[0u64] == "accounts/fireworks/models/kimi-k3p1-pro"
         assert only_kimi.models[1u64] == "accounts/fireworks/models/kimi-k3p2-flash"
+        assert only_kimi.entries.len() == 2u64
+        assert only_kimi.entries[0u64].id == "accounts/fireworks/models/kimi-k3p1-pro"
+        assert only_kimi.entries[0u64].base_model == "kimi-k3p1-pro"
+        assert only_kimi.entries[0u64].kind == "model"
+        assert only_kimi.entries[0u64].speed == "standard"
     }
 }
+
+// ============================================================================
+// Wave 1.5 — Router-Aware models_match, Speed Metadata, ModelInfo & Retry-After
+// ============================================================================
+
+test "models_match handles exact, prefix-stripped, router-to-base, auto, and genuine mismatches" {
+    // Exact & trimmed matches
+    assert models_match("accounts/fireworks/models/deepseek-v4p1-flash-1214", "accounts/fireworks/models/deepseek-v4p1-flash-1214")
+    assert models_match("  deepseek-v4p1-flash-1214  ", "deepseek-v4p1-flash-1214")
+
+    // Prefix-stripped canonical short name matches
+    assert models_match("accounts/fireworks/models/deepseek-v4p1-flash-1214", "deepseek-v4p1-flash-1214")
+    assert models_match("deepseek-v4p1-flash-1214", "accounts/fireworks/models/deepseek-v4p1-flash-1214")
+    assert models_match("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", "routers/deepseek-v4p1-flash-1214-ultrafast")
+
+    // Router-to-base matches across all router suffix/prefix conventions
+    assert models_match(
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    )
+    assert models_match(
+        "routers/kimi-k3p1-pro-spot",
+        "accounts/fireworks/models/kimi-k3p1-pro",
+    )
+    assert models_match("routers/kimi-k3p1-pro-spot", "kimi-k3p1-pro")
+    assert models_match(
+        "routers/spot-deepseek-v4-flash",
+        "accounts/fireworks/models/deepseek-v4-flash",
+    )
+    assert models_match(
+        "routers/glm-5p3-flash-flex-spot",
+        "accounts/fireworks/models/glm-5p3-flash",
+    )
+    assert models_match(
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us-spot",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    )
+    assert models_match(
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex",
+        "deepseek-v4p1-flash-1214",
+    )
+    assert models_match(
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us",
+        "deepseek-v4p1-flash-1214",
+    )
+    assert models_match(
+        "accounts/fireworks/routers/kimi-k3-fast",
+        "accounts/fireworks/models/kimi-k3",
+    )
+    assert models_match(
+        "accounts/fireworks/routers/future-x9-turbo",
+        "accounts/fireworks/models/future-x9",
+    )
+
+    // Auto router matches any non-empty returned model (case-insensitive, trimmed), rejects empty
+    assert models_match("auto", "accounts/fireworks/models/kimi-k3p1-pro")
+    assert models_match("AUTO", "deepseek-v4p1-flash-1214")
+    assert models_match("firerouter/auto", "accounts/fireworks/models/qwen4-max")
+    assert models_match("  FireRouter/Auto  ", "accounts/fireworks/models/glm-5p4")
+    assert !models_match("auto", "")
+    assert !models_match("firerouter/auto", "   ")
+
+    // Genuine mismatches must return false
+    assert !models_match("deepseek-v4p1-flash-1214", "kimi-k3p1-pro")
+    assert !models_match(
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "accounts/fireworks/models/kimi-k3p1-pro",
+    )
+    assert !models_match(
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        "accounts/fireworks/models/kimi-k3p1-pro",
+    )
+    assert !models_match(
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot",
+    )
+    assert !models_match(
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+    )
+    assert !models_match("", "deepseek-v4p1-flash-1214")
+    assert !models_match("deepseek-v4p1-flash-1214", "")
+
+    // extract_model_base_short consistency
+    assert extract_model_base_short("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast") == "deepseek-v4p1-flash-1214"
+    assert extract_model_base_short("routers/spot-deepseek-v4-flash") == "deepseek-v4-flash"
+    assert extract_model_base_short("routers/glm-5p3-flash-flex-spot") == "glm-5p3-flash"
+    assert extract_model_base_short("accounts/fireworks/models/kimi-k3p1-pro") == "kimi-k3p1-pro"
+}
+
+test "ModelResolution populates speed and available_speeds across symbolic, literal, and switch paths" {
+    let catalog = """
+    {"data":[
+      {"id":"accounts/fireworks/models/deepseek-v4p1-flash-1214"},
+      {"id":"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"},
+      {"id":"accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex"},
+      {"id":"accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot"},
+      {"id":"accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot"},
+      {"id":"accounts/fireworks/models/qwen4-max", "supports_chat": false, "supports_tools": true},
+      {"id":"accounts/fireworks/routers/qwen4-max-spot", "supports_chat": false, "supports_tools": true},
+      {"id":"firerouter/auto"}
+    ]}
+    """
+    // Symbolic @latest
+    let r_latest = resolve_model_spec(catalog, "deepseek-flash@latest")?
+    assert r_latest.model == "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    assert r_latest.speed == "standard"
+    assert r_latest.available_speeds.len() == 5u64
+    assert r_latest.available_speeds[0u64] == "standard"
+    assert r_latest.available_speeds[1u64] == "ultrafast"
+    assert r_latest.available_speeds[2u64] == "flex"
+    assert r_latest.available_speeds[3u64] == "spot"
+    assert r_latest.available_speeds[4u64] == "flex-spot"
+
+    // Symbolic @ultrafast
+    let r_uf = resolve_model_spec(catalog, "deepseek-flash@ultrafast")?
+    assert r_uf.speed == "ultrafast"
+    assert r_uf.available_speeds.len() == 5u64
+
+    // Symbolic @strong
+    let r_strong = resolve_model_spec(catalog, "@strong")?
+    assert r_strong.model == "accounts/fireworks/models/qwen4-max"
+    assert r_strong.speed == "standard"
+    assert r_strong.available_speeds.len() == 2u64
+    assert r_strong.available_speeds[0u64] == "standard"
+    assert r_strong.available_speeds[1u64] == "spot"
+
+    // Symbolic @auto
+    let r_auto = resolve_model_spec(catalog, "@auto")?
+    assert r_auto.model == "firerouter/auto"
+    assert r_auto.speed == "auto"
+    assert r_auto.available_speeds.len() == 1u64
+    assert r_auto.available_speeds[0u64] == "auto"
+
+    // Literal IDs populate speed via extract_base_model_and_speed and available_speeds from models_json
+    let lit_router = resolve_model_spec(catalog, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot")?
+    assert lit_router.speed == "flex-spot"
+    assert lit_router.available_speeds.len() == 5u64
+    assert lit_router.available_speeds[0u64] == "standard"
+
+    let lit_empty = resolve_model_spec("{\"data\":[]}", "accounts/fireworks/routers/kimi-k3p1-pro-spot")?
+    assert lit_empty.speed == "spot"
+    assert lit_empty.available_speeds.is_empty()
+
+    // resolve_model_with_speed & switch_model_speed
+    let ws = resolve_model_with_speed(catalog, "deepseek-flash", "spot")?
+    assert ws.speed == "spot"
+    assert ws.available_speeds.len() == 5u64
+
+    let sw = switch_model_speed(catalog, ws.model, "standard")?
+    assert sw.model == "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+    assert sw.speed == "standard"
+    assert sw.available_speeds.len() == 5u64
+}
+
+pub layer RichCatalogMockApi: FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse {
+            status: 200u16,
+            body: """
+            {"data":[
+              {"id":"accounts/fireworks/models/kimi-k3p1-pro","supports_chat":false,"supports_tools":true,"context_length":262144,"created":1735000100},
+              {"id":"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast","supports_chat":true,"supports_tools":true,"context_length":131072,"created":1735000200},
+              {"id":"accounts/fireworks/models/qwen3-embedding-8b","supports_chat":false,"supports_tools":false,"context_length":32768,"created":1734000000},
+              {"id":"firerouter/auto","created":1735000300}
+            ]}
+            """,
+            error: "",
+        }
+    }
+
+    fn chat_completions(_base_url: str, _body_json: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse { status: 200u16, body: "{\"ok\":true}", error: "" }
+    }
+}
+
+test "ModelListReport.entries populates full ModelInfo metadata and preserves backwards-compatible JSON" {
+    provide { RichCatalogMockApi } {
+        let rep = fetch_models_list(DEFAULT_BASE_URL, "", 30u64)?
+        assert rep.total == 4u64
+        assert rep.models.len() == 4u64
+        assert rep.entries.len() == 4u64
+
+        // Sorted alphabetically by id:
+        // 0: accounts/fireworks/models/kimi-k3p1-pro
+        // 1: accounts/fireworks/models/qwen3-embedding-8b
+        // 2: accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast
+        // 3: firerouter/auto
+        assert rep.entries[0u64].id == "accounts/fireworks/models/kimi-k3p1-pro"
+        assert rep.entries[0u64].base_model == "kimi-k3p1-pro"
+        assert rep.entries[0u64].kind == "model"
+        assert rep.entries[0u64].speed == "standard"
+        assert !rep.entries[0u64].supports_chat
+        assert rep.entries[0u64].supports_tools
+        assert rep.entries[0u64].context_length == 262144u64
+        assert rep.entries[0u64].created == 1735000100u64
+
+        assert rep.entries[1u64].id == "accounts/fireworks/models/qwen3-embedding-8b"
+        assert rep.entries[1u64].kind == "model"
+        assert !rep.entries[1u64].supports_chat
+        assert !rep.entries[1u64].supports_tools
+        assert rep.entries[1u64].context_length == 32768u64
+
+        assert rep.entries[2u64].id == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+        assert rep.entries[2u64].base_model == "deepseek-v4p1-flash-1214"
+        assert rep.entries[2u64].kind == "router"
+        assert rep.entries[2u64].speed == "ultrafast"
+        assert rep.entries[2u64].supports_chat
+        assert rep.entries[2u64].supports_tools
+        assert rep.entries[2u64].context_length == 131072u64
+        assert rep.entries[2u64].created == 1735000200u64
+
+        assert rep.entries[3u64].id == "firerouter/auto"
+        assert rep.entries[3u64].base_model == "firerouter/auto"
+        assert rep.entries[3u64].kind == "auto"
+        assert rep.entries[3u64].speed == "auto"
+        assert rep.entries[3u64].supports_chat
+        assert rep.entries[3u64].supports_tools
+        assert rep.entries[3u64].context_length == 0u64
+        assert rep.entries[3u64].created == 1735000300u64
+
+        // tools_only excludes qwen3-embedding-8b while keeping supports_chat: false + supports_tools: true
+        let tools_rep = fetch_models_filtered(DEFAULT_BASE_URL, "", "", true, 30u64)?
+        assert tools_rep.total == 3u64
+        assert tools_rep.entries.len() == 3u64
+        assert tools_rep.entries[0u64].id == "accounts/fireworks/models/kimi-k3p1-pro"
+
+        // Legacy JSON without new defaulted fields decodes cleanly
+        let old_task = std.json.decode<TaskSpec>("{\"name\":\"t1\",\"brief\":\"hi\"}")?
+        assert old_task.speed.is_empty()
+        let old_res = std.json.decode<ModelResolution>("{\"model\":\"m1\",\"candidates\":[\"m1\"]}")?
+        assert old_res.speed == "standard"
+        assert old_res.available_speeds.is_empty()
+        let old_http = std.json.decode<HttpResponse>("{\"status\":200,\"body\":\"\",\"error\":\"\"}")?
+        assert old_http.retry_after_sec == 0u64
+    }
+}
+
+pub layer RetryAfterHeaderMockApi(move calls: std.sync.Shared<std.sync.Mutex<u64>>, retry_sec: u64): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        HttpResponse { status: 200u16, body: "{\"data\":[]}", error: "" }
+    }
+
+    fn chat_completions(_base_url: str, _body_json: str, _timeout_sec: u64) -> HttpResponse {
+        let count = std.sync.Shared.with_mutex(calls) { c =>
+            c += 1u64
+            c
+        }
+        if count == 1u64 {
+            // Empty body (no JSON retry_after); relies purely on HTTP Retry-After header field.
+            HttpResponse { status: 429u16, body: "", error: "", retry_after_sec: retry_sec }
+        } else {
+            HttpResponse { status: 200u16, body: "{\"ok\":true}", error: "" }
+        }
+    }
+}
+
+test "parse_curl_output parses Retry-After header and call_chat_with_retry_budget honors retry_after_sec" {
+    // Integer Retry-After header
+    let r1 = parse_curl_output("{\"error\":\"rate limited\"}\n429\t7", "", true, false)
+    assert r1.status == 429u16
+    assert r1.body == "{\"error\":\"rate limited\"}"
+    assert r1.retry_after_sec == 7u64
+    assert r1.error.is_empty()
+
+    // Decimal Retry-After header rounds up to whole seconds
+    let r_dec = parse_curl_output("slow\n429\t1.5", "", true, false)
+    assert r_dec.status == 429u16
+    assert r_dec.retry_after_sec == 2u64
+
+    // HTTP-date Retry-After degrades gracefully to 0u64
+    let r_date = parse_curl_output("slow\n429\tWed, 21 Oct 2015 07:28:00 GMT", "", true, false)
+    assert r_date.status == 429u16
+    assert r_date.retry_after_sec == 0u64
+
+    // Absent Retry-After header with trailing newline in body
+    let r_no_hdr = parse_curl_output("{\"ok\":true}\n\n200\t", "", true, false)
+    assert r_no_hdr.status == 200u16
+    assert r_no_hdr.body == "{\"ok\":true}\n"
+    assert r_no_hdr.retry_after_sec == 0u64
+
+    // Empty body with Retry-After header
+    let r_empty = parse_curl_output("\n429\t5", "", true, false)
+    assert r_empty.status == 429u16
+    assert r_empty.body.is_empty()
+    assert r_empty.retry_after_sec == 5u64
+
+    // Huge Retry-After value caps cleanly at MAX_RETRY_AFTER_MS without overflow
+    assert compute_backoff_ms(0u64, 0u64, "", 999999999999999999u64) == MAX_RETRY_AFTER_MS
+    assert compute_backoff_ms(0u64, 0u64, "", 4u64) == 4000u64
+
+    // call_chat_with_retry_budget sleeps at least retry_after_sec (4s) from HTTP header
+    let c1 = std.sync.Shared.new_mutex(0u64)
+    let c1_layer = c1.share()
+    defer std.sync.Shared.release_mutex(move c1)
+    provide { std.sys.Clock.Test, RetryAfterHeaderMockApi(move c1_layer, 4u64) } {
+        let resp = call_chat_with_retry_budget(DEFAULT_BASE_URL, "{}", 30u64, 2u64, 0u64)
+        assert resp.status == 200u16
+        assert std.sys.Clock.Test.reading() >= 4000000000u64
+    }
+    assert std.sync.Shared.with_mutex(c1) { c => c } == 2u64
+
+    // Deadline tighter than Retry-After header (2s deadline vs 10s Retry-After) must not sleep past deadline
+    let c2 = std.sync.Shared.new_mutex(0u64)
+    let c2_layer = c2.share()
+    defer std.sync.Shared.release_mutex(move c2)
+    provide { std.sys.Clock.Test, RetryAfterHeaderMockApi(move c2_layer, 10u64) } {
+        let resp = call_chat_with_retry_budget(DEFAULT_BASE_URL, "{}", 30u64, 2u64, 2000000000u64)
+        assert resp.status == 429u16
+        assert resp.retry_after_sec == 10u64
+        assert std.sys.Clock.Test.reading() < 2000000000u64
+    }
+    assert std.sync.Shared.with_mutex(c2) { c => c } == 1u64
+}
+

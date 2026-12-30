@@ -24,6 +24,7 @@ pub struct HttpResponse {
     pub status: u16
     pub body: str
     pub error: str
+    pub retry_after_sec: u64 = 0u64
 }
 
 @derive(std.Json)
@@ -45,6 +46,8 @@ pub struct ProxyCheckResult {
 pub struct ModelResolution {
     pub model: str
     pub candidates: Vec<str>
+    pub speed: str = "standard"
+    pub available_speeds: Vec<str> = []
 }
 
 @derive(Copy, std.Json)
@@ -61,6 +64,7 @@ pub struct TaskSpec {
     pub repo: str = "."
     pub mode: str = "read-only"
     pub model: str = ""
+    pub speed: str = ""
     pub max_turns: u64 = 0u64
     pub timeout_sec: u64 = 0u64
     pub base_ref: str = "HEAD"
@@ -73,6 +77,7 @@ pub struct SwarmSpec {
     pub run_id: str = ""
     pub base_url: str = ""
     pub model: str = ""
+    pub speed: str = ""
     pub max_parallel: u64 = 4u64
     pub max_turns: u64 = 16u64
     pub timeout_sec: u64 = 120u64
@@ -115,6 +120,7 @@ pub struct WorkerMeta {
     pub branch: str
     pub mode: str
     pub model: str
+    pub speed: str = ""
     pub base_url: str
     pub state_dir: str
     pub created_at_ns: i64
@@ -199,10 +205,23 @@ pub struct ApplyReport {
 }
 
 @derive(std.Json)
+pub struct ModelInfo {
+    pub id: str
+    pub base_model: str
+    pub kind: str
+    pub speed: str
+    pub supports_chat: bool = true
+    pub supports_tools: bool = true
+    pub context_length: u64 = 0u64
+    pub created: u64 = 0u64
+}
+
+@derive(std.Json)
 pub struct ModelListReport {
     pub base_url: str
     pub total: u64
     pub models: Vec<str>
+    pub entries: Vec<ModelInfo> = []
 }
 
 @derive(std.Json)
@@ -235,6 +254,7 @@ pub struct WorkerRunOpts {
     pub run_id: str
     pub base_url: str
     pub default_model: str
+    pub default_speed: str = ""
     pub fallback_models: Vec<str> = []
     pub default_max_turns: u64 = 16u64
     pub default_timeout_sec: u64 = 120u64
@@ -253,6 +273,7 @@ pub struct SteerOpts {
     pub worker_name: str
     pub message: str
     pub model_override: str = ""
+    pub speed_override: str = ""
     pub max_turns: u64 = 0u64
     pub timeout_sec: u64 = 0u64
     pub state_dir: str = ".fw-swarm"
@@ -304,17 +325,168 @@ pub fn normalize_base_url(url: str) -> str {
     }
 }
 
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        if !is_ascii_digit(s.byte(i)) { break false }
+        continue(i + 1u64)
+    }
+}
+
+priv fn is_valid_speed_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0u64 {
+        return false
+    }
+    if tag.byte(0u64) == '-' || tag.byte(n - 1u64) == '-' {
+        return false
+    }
+    let prev_dash = false
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        let b = tag.byte(i)
+        if b == '-' {
+            if prev_dash { break false }
+            prev_dash = true
+        } else if is_ascii_lower(b) || is_ascii_digit(b) {
+            prev_dash = false
+        } else {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn is_size_or_quant_token(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2u64 {
+        return false
+    }
+    // e.g. `8b`, `30b`, `120b`, `2p4t`, `a3b`, `a95b`, `nvfp4`, `fp8`, `bf16`
+    let last = tok.byte(n - 1u64)
+    if (last == 'b' || last == 't') && is_ascii_digit(tok.byte(0u64)) {
+        return true
+    }
+    if tok.byte(0u64) == 'a' && last == 'b' && n >= 3u64 && is_ascii_digit(tok.byte(1u64)) {
+        return true
+    }
+    tok.starts_with("nvfp") || tok.starts_with("fp") || tok.starts_with("bf") || tok.starts_with("int")
+}
+
+priv fn is_model_id_lower(lower_id: str) -> bool {
+    lower_id.starts_with("accounts/fireworks/models/")
+        || lower_id.starts_with("models/")
+        || lower_id.contains("/models/")
+}
+
+priv fn is_router_id_lower(lower_id: str) -> bool {
+    lower_id.starts_with("accounts/fireworks/routers/")
+        || lower_id.starts_with("routers/")
+        || lower_id.contains("/routers/")
+}
+
 pub fn canonical_model_short_name(id: str) -> str {
     let trimmed = id.trim()
-    let models_prefix = "accounts/fireworks/models/"
-    if trimmed.starts_with(models_prefix) {
-        return trimmed[models_prefix.len()..trimmed.len()].clone()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let m_idx: Option<u64> = try { .Some(lower.find("/models/")?) } catch { NotFound => .None }
+    match m_idx {
+        .Some(pos) => { return trimmed[pos + 8u64..trimmed.len()].clone() },
+        .None => (),
     }
-    let routers_prefix = "accounts/fireworks/routers/"
-    if trimmed.starts_with(routers_prefix) {
-        return trimmed[routers_prefix.len()..trimmed.len()].clone()
+    let r_idx: Option<u64> = try { .Some(lower.find("/routers/")?) } catch { NotFound => .None }
+    match r_idx {
+        .Some(pos) => { return trimmed[pos + 9u64..trimmed.len()].clone() },
+        .None => (),
+    }
+    if lower.starts_with("models/") {
+        return trimmed[7u64..trimmed.len()].clone()
+    }
+    if lower.starts_with("routers/") {
+        return trimmed[8u64..trimmed.len()].clone()
     }
     trimmed
+}
+
+/// Extract `(base_model_short_name, speed)` from any Fireworks model or router ID.
+/// Direct `models/` entries return `"standard"`; `auto`/`firerouter/auto` return `"auto"`;
+/// `routers/` entries recognize `-flex-spot`, `-us-spot`, `-ultrafast`, `-fast`, `-flex`,
+/// `-spot`, `-us`, prefix `spot-`, and any future dynamic `-<tag>` suffix.
+pub fn extract_base_model_and_speed(id: str) -> (str, str) {
+    let trimmed = id.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "auto" || lower == "firerouter/auto" {
+        return (trimmed.clone(), "auto")
+    }
+    let short = canonical_model_short_name(trimmed)
+    let short_lower = std.text.ascii_lower_str(short)
+    if !is_router_id_lower(lower) {
+        return (short, "standard")
+    }
+    let n = short.len()
+    if short_lower.ends_with("-flex-spot") && n > 10u64 {
+        return (short[0..n - 10u64].clone(), "flex-spot")
+    }
+    if short_lower.ends_with("-us-spot") && n > 8u64 {
+        return (short[0..n - 8u64].clone(), "us-spot")
+    }
+    if short_lower.ends_with("-ultrafast") && n > 10u64 {
+        return (short[0..n - 10u64].clone(), "ultrafast")
+    }
+    if short_lower.ends_with("-fast") && n > 5u64 {
+        return (short[0..n - 5u64].clone(), "fast")
+    }
+    if short_lower.ends_with("-flex") && n > 5u64 {
+        return (short[0..n - 5u64].clone(), "flex")
+    }
+    if short_lower.ends_with("-spot") && n > 5u64 {
+        return (short[0..n - 5u64].clone(), "spot")
+    }
+    if short_lower.ends_with("-us") && n > 3u64 {
+        return (short[0..n - 3u64].clone(), "us")
+    }
+    if short_lower.starts_with("spot-") && n > 5u64 {
+        return (short[5u64..n].clone(), "spot")
+    }
+    // Dynamic fallback for future `-<tag>` router suffixes (e.g. `routers/future-x9-turbo`).
+    let last_dash: Option<u64> = .None
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        if short.byte(i - 1u64) == '-' {
+            last_dash = .Some(i - 1u64)
+            break
+        }
+        continue(i - 1u64)
+    }
+    match last_dash {
+        .Some(pos) => {
+            if pos > 0u64 && pos + 1u64 < n {
+                let tail = short_lower[pos + 1u64..n].clone()
+                if !is_all_digits(tail) && !is_size_or_quant_token(tail) && is_valid_speed_tag(tail) {
+                    return (short[0..pos].clone(), tail)
+                }
+            }
+        },
+        .None => (),
+    }
+    (short, "router")
+}
+
+/// Extract the stripped base model short name from any Fireworks model or router ID.
+pub fn extract_model_base_short(id: str) -> str {
+    let (base, _) = extract_base_model_and_speed(id)
+    base
 }
 
 pub fn models_match(requested: str, returned: str) -> bool {
@@ -326,9 +498,22 @@ pub fn models_match(requested: str, returned: str) -> bool {
     if req.is_empty() || ret.is_empty() {
         return false
     }
+    let req_lower = std.text.ascii_lower_str(req)
+    if req_lower == "auto" || req_lower == "firerouter/auto" {
+        return true
+    }
     let req_short = canonical_model_short_name(req)
     let ret_short = canonical_model_short_name(ret)
-    !req_short.is_empty() && req_short == ret_short
+    if !req_short.is_empty() && req_short == ret_short {
+        return true
+    }
+    if is_router_id_lower(req_lower) {
+        let req_base = extract_model_base_short(req)
+        if !req_base.is_empty() && req_base == ret_short {
+            return true
+        }
+    }
+    false
 }
 
 pub fn validate_worker_mode(mode: str) -> str fails { SwarmError } {
