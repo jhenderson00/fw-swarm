@@ -31,16 +31,27 @@ Model selection accepts:
 - **Family or short name + optional `@<speed>`:** e.g. `deepseek-flash@ultrafast`, `kimi-k3p1-pro@ultrafast`, `glm-5p3-flash@flex-spot`, `ember-1@spot`, `qwen4-max@standard`, or separate `--model <family> --speed <tier>`.
 - **Literal Fireworks IDs:** Full `accounts/fireworks/models/...`, `accounts/fireworks/routers/...`, `auto`, or `firerouter/auto`.
 
-Supported speed tiers: `standard`, `fast`, `ultrafast`, `flex`, `spot`, `flex-spot`, `us`, `us-spot`, `auto`, plus any future `-<tag>` router suffix. Note that `spot` / `flex-spot` / `us-spot` routers may require account-level entitlement on Fireworks (otherwise the API returns HTTP `403 permission_denied`).
+Supported speed tiers: `standard`, `fast`, `ultrafast`, `flex`, `spot`, `flex-spot`, `us`, `us-spot`, `auto`, plus any future `-<tag>` router suffix. Note that `spot` / `flex-spot` / `us-spot` routers may require account-level entitlement on Fireworks (otherwise pass `--fallback-standard` or `"fallback_standard": true` to fail over automatically from HTTP `403` to `standard`).
+
+### Recommended Model & Speed Playbook
+
+| Use case | Recommended spec | Notes |
+| --- | --- | --- |
+| Fast parallel recon & audits (`read-only`) | `deepseek-flash@ultrafast` | Fastest low-cost default (~2–3s turns); `glm-5p3-flash@ultrafast` / `@standard` also work well. |
+| Complex edits & cross-model verification | `kimi-k3p1-pro@ultrafast` or `@strong` | `@strong` picks the top flagship tool-capable model (e.g. `qwen4-max`); `glm-5p4@standard` / `minimax-m4@standard` are strong alternatives. |
+| Cost-optimized batch runs | `@spot` / `@flex-spot` + `--fallback-standard` | Gracefully fails over from HTTP `403` when spot entitlement is unavailable. |
+| Mid-session escalation | `fw-swarm steer --model kimi-k3p1-pro --speed ultrafast` | Escalates only stuck workers without restarting or losing conversation state. |
 
 ## Antigravity Remote Agent Setup
 
 1. Confirm your **Network Secret** in **Settings > Environments > Network secrets**:
    - **Host:** `api.fireworks.ai`
    - **Auth:** Bearer token (`FIREWORKS_API_KEY`)
-2. Attach the repo containing `.agents/environment.json` and `.agents/skills/fireworks-swarm/SKILL.md` to a **Remote** project (or upload `.agents/skills/fireworks-swarm/` under **Plugins > Skills > + Add Skill**).
-3. Inside the Remote session, verify proxy injection/auth and browse available models:
+2. **Same repo:** Attach this repo containing `.agents/environment.json` and `.agents/skills/fireworks-swarm/SKILL.md` to a **Remote** project — `.agents/environment.json` builds `fw-swarm` automatically and rebuilds whenever any top-level `.blood` file is newer than `$HOME/.local/bin/fw-swarm`.
+3. **Cross-project usage:** Install/sync `.agents/skills/fireworks-swarm/` as a global Antigravity skill (**Plugins > Skills > + Add Skill** or `save_skill`), attach the private `jhenderson00/fw-swarm` repo when a project VM needs to bootstrap `fw-swarm`, and set `FW_SWARM_STATE_DIR=/tmp/fw-swarm` (or rely on `$XDG_STATE_HOME/fw-swarm`) when targeting external repos that do not gitignore `.fw-swarm/`.
+4. Inside the Remote session, verify proxy injection/auth and browse available models:
    ```bash
+   fw-swarm --version
    fw-swarm check-proxy
    fw-swarm models --tools-only
    fw-swarm resolve-model --spec deepseek-flash@ultrafast --list-speeds
