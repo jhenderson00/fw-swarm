@@ -1,5 +1,12 @@
 namespace fw_swarm
 
+pub const MAX_TIMEOUT_SEC: u64 = 3600u64
+pub const DEFAULT_MODELS_TIMEOUT_SEC: u64 = 30u64
+pub const CURL_CONNECT_TIMEOUT_SEC: u64 = 10u64
+pub const MAX_RETRY_SHIFT: u64 = 10u64
+pub const MAX_BACKOFF_MS: u64 = 30000u64
+pub const MAX_RETRY_AFTER_MS: u64 = 60000u64
+
 /// Shareable HTTP interface for Fireworks AI.
 /// Live layer uses `curl` so Antigravity Remote Agents' HTTPS_PROXY, CA certs,
 /// and Network Secrets header injection work without unaudited TLS stacks.
@@ -9,16 +16,19 @@ pub shareable service FireworksApi default CurlFireworksApi {
 }
 
 /// Live layer backed by `curl` via `std.sys.Process`.
-/// Reads `FIREWORKS_API_KEY` only when passed explicitly via `CurlFireworksApiWithKey`
-/// or left empty so Antigravity Remote Agents' Network Secrets proxy injects
-/// `Authorization: Bearer <secret>` automatically.
+/// Delegates to `CurlFireworksApiWithKey("")` so Antigravity Remote Agents'
+/// Network Secrets proxy injects `Authorization: Bearer <secret>` automatically.
 pub layer CurlFireworksApi: FireworksApi needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     fn list_models(base_url: str, timeout_sec: u64) -> HttpResponse {
-        curl_get_models(base_url, "", timeout_sec, false)
+        provide { CurlFireworksApiWithKey("") } {
+            FireworksApi.list_models(base_url, timeout_sec)
+        }
     }
 
     fn chat_completions(base_url: str, body_json: str, timeout_sec: u64) -> HttpResponse {
-        curl_post_chat(base_url, "", body_json, timeout_sec)
+        provide { CurlFireworksApiWithKey("") } {
+            FireworksApi.chat_completions(base_url, body_json, timeout_sec)
+        }
     }
 }
 
@@ -32,7 +42,67 @@ pub layer CurlFireworksApiWithKey(move api_key: str): FireworksApi needs { std.s
     }
 }
 
-pub fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, timed_out: bool) -> HttpResponse {
+// ============================================================================
+// HTTP Transport (`curl` via stdin piping + non-argv auth)
+// ============================================================================
+
+priv fn clamp_timeout_sec(timeout_sec: u64, default_sec: u64) -> u64 {
+    let eff = if timeout_sec == 0u64 { default_sec } else { timeout_sec }
+    if eff > MAX_TIMEOUT_SEC {
+        MAX_TIMEOUT_SEC
+    } else {
+        eff
+    }
+}
+
+/// Escape an API key into a curl `-K` config snippet setting `Authorization: Bearer ...`.
+/// Rejects CR/LF characters so header injection is impossible.
+priv fn format_curl_auth_config(api_key: str) -> Result<str, str> {
+    let n = api_key.len()
+    let out = std.bytes.Bytes.with_capacity(n + 40u64)
+    out.push_str("header = \"Authorization: Bearer ")
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b = api_key.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return .Err("invalid control character in Authorization token")
+        }
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    out.push_str("\"\n")
+    let cfg = try { out.to_str()? } catch {
+        std.Malformed { .. } => { return .Err("invalid UTF-8 in Authorization token") }
+    }
+    .Ok(cfg)
+}
+
+priv fn build_curl_base_command(eff_timeout: u64, budget_pad_sec: u64) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--location")
+    std.sys.arg(mut cmd, "--compressed")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "$CURL_CONNECT_TIMEOUT_SEC")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "$eff_timeout")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Accept: application/json")
+    std.sys.timeout(mut cmd, (eff_timeout + budget_pad_sec) * 1000000000u64)
+    cmd
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+/// Parses `curl -w "\n%{http_code}"` output using an O(1) backward scan from the end
+/// of stdout, avoiding full-body intermediate clones.
+priv fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, timed_out: bool) -> HttpResponse {
     if timed_out {
         return HttpResponse { status: 0u16, body: "", error: "curl request timed out" }
     }
@@ -41,27 +111,36 @@ pub fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, timed
         let err_text = if msg.is_empty() { "curl exited non-zero" } else { msg }
         return HttpResponse { status: 0u16, body: raw_stdout.clone(), error: err_text }
     }
-    let trimmed_end = std.text.trim_end(raw_stdout)
-    // Find the last newline separating body and HTTP status code appended by -w "\n%{http_code}".
-    let last_nl: Option<u64> = .None
-    let n = trimmed_end.len()
-    loop (i: u64 = 0u64) {
-        if i >= n { break }
-        if trimmed_end.byte(i) == '\n' {
-            last_nl = .Some(i)
+    let end = raw_stdout.len()
+    loop (e: u64 = end) {
+        if e == 0u64 || !is_ascii_ws(raw_stdout.byte(e - 1u64)) {
+            end = e
+            break
         }
-        continue(i + 1u64)
+        continue(e - 1u64)
+    }
+    // Scan backwards from `end` to find the last newline separating body and HTTP status code.
+    let last_nl: Option<u64> = .None
+    loop (i: u64 = end) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        if raw_stdout.byte(idx) == '\n' {
+            last_nl = .Some(idx)
+            break
+        }
+        continue(idx)
     }
     match last_nl {
         .Some(pos) => {
-            let status_str = trimmed_end[pos + 1u64..n].trim()
-            let code = std.num.parse_u16(status_str) ?? 0u16
-            let body = trimmed_end[0..pos].clone()
+            let status_view: view str = raw_stdout[pos + 1u64..end]
+            let code = std.num.parse_u16(status_view.trim()) ?? 0u16
+            let body = raw_stdout[0..pos].clone()
             let err_msg = if code == 0u16 { "missing HTTP status code from curl" } else { "" }
             HttpResponse { status: code, body, error: err_msg }
         },
         .None => {
-            let code = std.num.parse_u16(trimmed_end) ?? 0u16
+            let code_view: view str = raw_stdout[0..end]
+            let code = std.num.parse_u16(code_view.trim()) ?? 0u16
             if code >= 100u16 && code <= 599u16 {
                 HttpResponse { status: code, body: "", error: "" }
             } else {
@@ -71,6 +150,125 @@ pub fn parse_curl_output(raw_stdout: str, stderr: str, exit_ok_flag: bool, timed
     }
 }
 
+/// Execute a command piping `stdin_data` via `std.sys.spawn_stdin` (`PipeChild.write_all`
+/// interleaves non-blocking stdout/stderr draining to prevent pipe deadlocks).
+priv fn run_curl_with_stdin(cmd: std.sys.Command, stdin_data: str) -> HttpResponse needs { std.sys.Process } {
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return HttpResponse { status: 0u16, body: "", error: "curl request timed out" }
+            }
+            return HttpResponse { status: 0u16, body: "", error: "failed to spawn curl (${path}): ${kind.message()}" }
+        }
+    }
+    let payload = std.bytes.of_str(stdin_data)
+    let write_res: Result<(), (std.sys.IoKind, str)> = try {
+        std.sys.PipeChild.write_all(mut child, payload)?
+        std.sys.PipeChild.close_stdin(mut child)
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err((kind, path)),
+    }
+    match write_res {
+        .Ok(_) => (),
+        .Err((kind, path)) => {
+            if kind is .TimedOut {
+                std.sys.PipeChild.abort(move child)
+                return HttpResponse { status: 0u16, body: "", error: "curl request timed out" }
+            }
+            if !(kind is .BrokenPipe) {
+                std.sys.PipeChild.abort(move child)
+                return HttpResponse { status: 0u16, body: "", error: "failed writing stdin to curl (${path}): ${kind.message()}" }
+            }
+            // On BrokenPipe, curl exited early; fall through to `close` so stderr/exit status are captured.
+        },
+    }
+    let out = try { std.sys.PipeChild.close(move child)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return HttpResponse { status: 0u16, body: "", error: "curl request timed out" }
+            }
+            return HttpResponse { status: 0u16, body: "", error: "failed to run curl (${path}): ${kind.message()}" }
+        }
+    }
+    parse_curl_output(out.stdout, out.stderr, exit_ok(out.status), out.timed_out)
+}
+
+priv fn remove_tree_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Create a private `0o700` temp directory and write a `0o600` curl `-K` config file inside it.
+/// Uses `std.sys.Fs.temp_seed` (process-wide atomic counter) + `create_dir_mode` (O_EXCL-like
+/// atomic mkdir) + `AtomicFile.create(..., 0o600u32)` so credentials never leak to argv or other users.
+priv fn create_private_auth_config(cfg_content: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, seed) = std.sys.Fs.temp_seed("fw-auth")
+    let now_ns = std.sys.Clock.now()
+    let dir_path = ""
+    let created = false
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 64u64 { break }
+        let nonce = std.u64.wrapping_add(seed, attempt)
+        let candidate = "/tmp/fw-swarm-auth-${pid}-${now_ns}-${nonce}"
+        let res: Result<(), (std.sys.IoKind, str)> = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err((kind, path)),
+        }
+        match res {
+            .Ok(_) => {
+                dir_path = candidate
+                created = true
+                break
+            },
+            .Err((kind, path)) => {
+                if kind is .Exists {
+                    continue(attempt + 1u64)
+                }
+                return .Err("failed to create private auth dir (${path}): ${kind.message()}")
+            },
+        }
+    }
+    if !created {
+        return .Err("failed to allocate unique private auth directory")
+    }
+    let cfg_path = "${dir_path}/hdr.cfg"
+    let cfg_bytes = std.bytes.of_str(cfg_content)
+    let af = try { std.sys.AtomicFile.create(cfg_path, 0o600u32)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _cleaned = remove_tree_best_effort(dir_path)
+            return .Err("failed to create private auth config (${path}): ${kind.message()}")
+        }
+    }
+    let wr: Result<(), (std.sys.IoKind, str)> = try {
+        std.sys.AtomicFile.write_all(af, cfg_bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err((kind, path)),
+    }
+    match wr {
+        .Ok(_) => (),
+        .Err((kind, path)) => {
+            std.sys.AtomicFile.abort(move af)
+            let _cleaned = remove_tree_best_effort(dir_path)
+            return .Err("failed to write private auth config (${path}): ${kind.message()}")
+        },
+    }
+    try { std.sys.AtomicFile.commit(move af)? } catch {
+        std.sys.IoError { kind, path } => {
+            let _cleaned = remove_tree_best_effort(dir_path)
+            return .Err("failed to commit private auth config (${path}): ${kind.message()}")
+        }
+    }
+    .Ok((dir_path, cfg_path))
+}
+
 pub fn curl_get_models(
     base_url: str,
     api_key: str,
@@ -78,32 +276,39 @@ pub fn curl_get_models(
     send_dummy_auth: bool,
 ) -> HttpResponse needs { std.sys.Process } {
     let url = "${normalize_base_url(base_url)}/models"
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "--silent")
-    std.sys.arg(mut cmd, "--show-error")
-    std.sys.arg(mut cmd, "--location")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "${if timeout_sec == 0u64 { 30u64 } else { timeout_sec }}")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Accept: application/json")
+    let eff_timeout = clamp_timeout_sec(timeout_sec, DEFAULT_MODELS_TIMEOUT_SEC)
+    let cmd = build_curl_base_command(eff_timeout, 5u64)
+    let auth_cfg = ""
     if send_dummy_auth {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, "Authorization: Bearer dummy")
+        auth_cfg = "header = \"Authorization: Bearer dummy\"\n"
     } else if !api_key.is_empty() {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, "Authorization: Bearer ${api_key}")
+        match format_curl_auth_config(api_key) {
+            .Ok(cfg) => { auth_cfg = cfg },
+            .Err(msg) => {
+                return HttpResponse { status: 0u16, body: "", error: msg }
+            },
+        }
+    }
+    if !auth_cfg.is_empty() {
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, "-")
     }
     std.sys.arg(mut cmd, "-w")
     std.sys.arg(mut cmd, "\n%{http_code}")
     std.sys.arg(mut cmd, url)
-    let budget_ns = (if timeout_sec == 0u64 { 30u64 } else { timeout_sec } + 5u64) * 1000000000u64
-    std.sys.timeout(mut cmd, budget_ns)
-    let out = try { std.sys.Process.run_status(cmd)? } catch {
-        e => {
-            return HttpResponse { status: 0u16, body: "", error: "failed to run curl: ${e.path}" }
+    if !auth_cfg.is_empty() {
+        run_curl_with_stdin(cmd, auth_cfg)
+    } else {
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut {
+                    return HttpResponse { status: 0u16, body: "", error: "curl request timed out" }
+                }
+                return HttpResponse { status: 0u16, body: "", error: "failed to run curl (${path}): ${kind.message()}" }
+            }
         }
+        parse_curl_output(out.stdout, out.stderr, exit_ok(out.status), out.timed_out)
     }
-    parse_curl_output(out.stdout, out.stderr, exit_ok(out.status), out.timed_out)
 }
 
 pub fn curl_post_chat(
@@ -113,50 +318,162 @@ pub fn curl_post_chat(
     timeout_sec: u64,
 ) -> HttpResponse needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let url = "${normalize_base_url(base_url)}/chat/completions"
-    let ts = std.sys.Clock.now()
-    let pid = std.sys.Process.pid()
-    let tmp_path = "/tmp/fw-swarm-req-${pid}-${ts}.json"
-    try { std.sys.write_text(tmp_path, body_json)? } catch {
-        e => {
-            return HttpResponse { status: 0u16, body: "", error: "failed to write request body: ${e.path}" }
-        }
-    }
-    defer try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
-
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "--silent")
-    std.sys.arg(mut cmd, "--show-error")
-    std.sys.arg(mut cmd, "--location")
+    let eff_timeout = clamp_timeout_sec(timeout_sec, DEFAULT_TIMEOUT_SEC)
+    let cmd = build_curl_base_command(eff_timeout, 10u64)
     std.sys.arg(mut cmd, "-X")
     std.sys.arg(mut cmd, "POST")
-    std.sys.arg(mut cmd, "--max-time")
-    let eff_timeout = if timeout_sec == 0u64 { DEFAULT_TIMEOUT_SEC } else { timeout_sec }
-    std.sys.arg(mut cmd, "$eff_timeout")
     std.sys.arg(mut cmd, "-H")
     std.sys.arg(mut cmd, "Content-Type: application/json")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Accept: application/json")
-    if !api_key.is_empty() {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, "Authorization: Bearer ${api_key}")
+
+    let auth_dir = ""
+    defer {
+        if !auth_dir.is_empty() {
+            let _cleaned = remove_tree_best_effort(auth_dir)
+        }
     }
+    if !api_key.is_empty() {
+        let cfg_text = match format_curl_auth_config(api_key) {
+            .Ok(cfg) => cfg,
+            .Err(msg) => {
+                return HttpResponse { status: 0u16, body: "", error: msg }
+            },
+        }
+        match create_private_auth_config(cfg_text) {
+            .Ok((dir_p, cfg_p)) => {
+                auth_dir = dir_p
+                std.sys.arg(mut cmd, "-K")
+                std.sys.arg(mut cmd, cfg_p)
+            },
+            .Err(msg) => {
+                return HttpResponse { status: 0u16, body: "", error: msg }
+            },
+        }
+    }
+
     std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@$tmp_path")
+    std.sys.arg(mut cmd, "@-")
     std.sys.arg(mut cmd, "-w")
     std.sys.arg(mut cmd, "\n%{http_code}")
     std.sys.arg(mut cmd, url)
-    std.sys.timeout(mut cmd, (eff_timeout + 10u64) * 1000000000u64)
-
-    let out = try { std.sys.Process.run_status(cmd)? } catch {
-        e => {
-            return HttpResponse { status: 0u16, body: "", error: "failed to run curl: ${e.path}" }
-        }
-    }
-    parse_curl_output(out.stdout, out.stderr, exit_ok(out.status), out.timed_out)
+    run_curl_with_stdin(cmd, body_json)
 }
+
+// ============================================================================
+// Retries, Backoff, Deadlines & Failover
+// ============================================================================
 
 pub fn is_retryable_status(status: u16) -> bool {
     status == 429u16 || (status >= 500u16 && status <= 599u16)
+}
+
+priv fn is_retryable_response(resp: HttpResponse) -> bool {
+    is_retryable_status(resp.status) || (resp.status == 0u16 && !resp.error.is_empty())
+}
+
+pub fn is_model_not_found_response(resp: HttpResponse) -> bool {
+    if resp.status == 404u16 {
+        return true
+    }
+    if resp.status == 400u16 {
+        let lower = std.text.ascii_lower_str(resp.body)
+        return lower.contains("model_not_found")
+            || lower.contains("model not found")
+            || lower.contains("does not exist")
+    }
+    false
+}
+
+/// Extract optional numeric `retry_after` (in seconds) from a JSON error payload.
+priv fn parse_retry_after_ms(body: str) -> Option<u64> {
+    if body.is_empty() {
+        return .None
+    }
+    let c = std.json.Cursor.new(body)
+    let top_u = c.opt_u64("retry_after") catch { std.json.Bad { .. } => .None }
+    match top_u {
+        .Some(sec) => {
+            if sec > 0u64 {
+                let ms = sec * 1000u64
+                return .Some(if ms > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { ms })
+            }
+        },
+        .None => (),
+    }
+    let err_opt = c.get_field("error") catch { std.json.Bad { .. } => .None }
+    match err_opt {
+        .Some(err_cur) => {
+            let nested_u = err_cur.opt_u64("retry_after") catch { std.json.Bad { .. } => .None }
+            match nested_u {
+                .Some(sec) => {
+                    if sec > 0u64 {
+                        let ms = sec * 1000u64
+                        return .Some(if ms > MAX_RETRY_AFTER_MS { MAX_RETRY_AFTER_MS } else { ms })
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
+priv fn compute_backoff_ms(attempt: u64, clock_now_ns: u64, body: str) -> u64 {
+    let shift = if attempt < MAX_RETRY_SHIFT { attempt } else { MAX_RETRY_SHIFT }
+    let raw_ms = 500u64 * (1u64 << shift)
+    let base_ms = if raw_ms > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { raw_ms }
+    // Deterministic-under-Fixed-clock jitter in [50%, 150%].
+    let mixed = (clock_now_ns ^ (clock_now_ns >> 17u64)) ^ std.u64.wrapping_mul(attempt + 1u64, 2654435761u64)
+    let pct = 500u64 + (mixed % 1001u64)
+    let jittered = (base_ms * pct) / 1000u64
+    let backoff = if jittered == 0u64 { 1u64 } else { jittered }
+    match parse_retry_after_ms(body) {
+        .Some(ra_ms) => if ra_ms > backoff { ra_ms } else { backoff },
+        .None => backoff,
+    }
+}
+
+pub fn call_chat_with_retry_budget(
+    base_url: str,
+    body_json: str,
+    timeout_sec: u64,
+    max_retries: u64,
+    deadline_ns: u64,
+) -> HttpResponse needs { FireworksApi, std.sys.Clock } {
+    let base_timeout = clamp_timeout_sec(timeout_sec, DEFAULT_TIMEOUT_SEC)
+    loop (attempt: u64 = 0u64) {
+        let req_timeout = base_timeout
+        if deadline_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                return HttpResponse { status: 0u16, body: "", error: "request deadline exceeded" }
+            }
+            let rem_ns = deadline_ns - now
+            let rem_sec = (rem_ns + 999999999u64) / 1000000000u64
+            let capped = if rem_sec == 0u64 { 1u64 } else { rem_sec }
+            if capped < req_timeout {
+                req_timeout = capped
+            }
+        }
+        let resp = FireworksApi.chat_completions(base_url, body_json, req_timeout)
+        if !is_retryable_response(resp) || attempt >= max_retries {
+            return resp
+        }
+        let after_now = std.sys.Clock.now()
+        let sleep_ms = compute_backoff_ms(attempt, after_now, resp.body)
+        if deadline_ns > 0u64 {
+            if after_now >= deadline_ns {
+                return resp
+            }
+            let rem_ns = deadline_ns - after_now
+            let sleep_ns = sleep_ms * 1000000u64
+            if sleep_ns >= rem_ns {
+                return resp
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        continue(attempt + 1u64)
+    }
 }
 
 pub fn call_chat_with_retry(
@@ -165,43 +482,96 @@ pub fn call_chat_with_retry(
     timeout_sec: u64,
     max_retries: u64,
 ) -> HttpResponse needs { FireworksApi, std.sys.Clock } {
-    loop (attempt: u64 = 0u64) {
-        let resp = FireworksApi.chat_completions(base_url, body_json, timeout_sec)
-        if resp.error.is_empty() && !is_retryable_status(resp.status) {
-            return resp
-        }
-        if attempt >= max_retries || (!resp.error.is_empty() && resp.status == 0u16) {
-            return resp
-        }
-        let backoff_ms: i64 = (500u64 * (1u64 << attempt)).to_i64()
-        std.sys.Clock.sleep(std.time.millis(backoff_ms))
-        continue(attempt + 1u64)
-    }
+    call_chat_with_retry_budget(base_url, body_json, timeout_sec, max_retries, 0u64)
 }
 
-pub fn check_proxy(base_url: str, api_key: str) -> ProxyCheckResult needs { std.sys.Process } {
+/// Try ordered candidate models with per-candidate retry on 429/5xx/transport errors
+/// and immediate failover on 404/400 `model_not_found`.
+pub fn call_chat_with_failover(
+    base_url: str,
+    candidates: [str],
+    build_body: |str| -> str,
+    timeout_sec: u64,
+    max_retries: u64,
+    deadline_ns: u64,
+) -> (str, HttpResponse) needs { FireworksApi, std.sys.Clock } {
+    if candidates.len() == 0u64 {
+        return ("", HttpResponse { status: 0u16, body: "", error: "no candidate models provided" })
+    }
+    let last_model = ""
+    let last_resp = HttpResponse { status: 0u16, body: "", error: "no candidate models tried" }
+    let n = candidates.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let model = candidates[i]
+        let body = build_body(model)
+        let resp = call_chat_with_retry_budget(base_url, body, timeout_sec, max_retries, deadline_ns)
+        if resp.error.is_empty() && resp.status >= 200u16 && resp.status < 300u16 {
+            return (model.clone(), resp)
+        }
+        last_model = model.clone()
+        last_resp = resp
+        let should_failover = is_model_not_found_response(last_resp) || is_retryable_response(last_resp)
+        if !should_failover {
+            return (last_model, last_resp)
+        }
+        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            return (last_model, last_resp)
+        }
+        continue(i + 1u64)
+    }
+    (last_model, last_resp)
+}
+
+// ============================================================================
+// Proxy Check (3 distinct probes + pure classifier + parallel variant)
+// ============================================================================
+
+pub fn classify_proxy_check(
+    base_url: str,
+    local_key_present: bool,
+    unauth: HttpResponse,
+    dummy: HttpResponse,
+    auth: HttpResponse,
+) -> ProxyCheckResult {
     let url = normalize_base_url(base_url)
-    let unauth = curl_get_models(url, api_key, 20u64, false)
-    let dummy = curl_get_models(url, "", 20u64, true)
     let unauth_ok = unauth.error.is_empty() && unauth.status == 200u16
     let dummy_ok = dummy.error.is_empty() && dummy.status == 200u16
-    let local_key_present = !api_key.is_empty()
+    let auth_ok = local_key_present && auth.error.is_empty() && auth.status == 200u16
+    let auth_status = if local_key_present { auth.status } else { 0u16 }
+
+    let errors: Vec<str> = []
+    push_unique_str(mut errors, unauth.error)
+    push_unique_str(mut errors, dummy.error)
+    if local_key_present {
+        push_unique_str(mut errors, auth.error)
+    }
+    let first_err = if errors.is_empty() { "" } else { errors[0].clone() }
+
     let rec = if unauth_ok && dummy_ok {
-        "proxy injects and overwrites Authorization header; fw-swarm and OpenAI-compatible CLIs work directly"
+        "proxy injects and overwrites Authorization header; fw-swarm works directly (keyless or with FIREWORKS_API_KEY)"
     } else if unauth_ok && !dummy_ok {
-        "proxy injects Authorization only when omitted; use fw-swarm directly (it omits Authorization when FIREWORKS_API_KEY is unset)"
-    } else if local_key_present && !unauth_ok {
-        "local FIREWORKS_API_KEY is set but request failed; check key validity and network access"
+        if local_key_present && auth_ok {
+            "proxy injects Authorization when omitted and FIREWORKS_API_KEY also works; fw-swarm works directly"
+        } else if local_key_present && !auth_ok {
+            "proxy injects Authorization only when omitted, while FIREWORKS_API_KEY failed; unset FIREWORKS_API_KEY so the egress proxy injects auth"
+        } else {
+            "proxy injects Authorization only when omitted; use fw-swarm directly (it omits Authorization when FIREWORKS_API_KEY is unset)"
+        }
+    } else if auth_ok {
+        if dummy_ok {
+            "proxy overwrites Authorization on non-empty headers; keep FIREWORKS_API_KEY set for fw-swarm"
+        } else {
+            "FIREWORKS_API_KEY works (local key or proxy-swapped Network Secret); keep FIREWORKS_API_KEY set for fw-swarm"
+        }
+    } else if dummy_ok {
+        "proxy overwrites non-empty Authorization headers but does not inject when omitted; set FIREWORKS_API_KEY (e.g. a proxy-swapped Network Secret)"
+    } else if local_key_present {
+        "FIREWORKS_API_KEY is set but requests failed; check key validity, proxy Network Secret config, and network access"
     } else {
         "no working Fireworks auth detected; in Remote Agents confirm Network Secret for api.fireworks.ai (Bearer token), or set FIREWORKS_API_KEY locally"
     }
-    let err = if !unauth.error.is_empty() {
-        unauth.error
-    } else if !dummy.error.is_empty() {
-        dummy.error
-    } else {
-        ""
-    }
+
     ProxyCheckResult {
         base_url: url,
         unauth_status: unauth.status,
@@ -210,132 +580,244 @@ pub fn check_proxy(base_url: str, api_key: str) -> ProxyCheckResult needs { std.
         dummy_auth_ok: dummy_ok,
         local_key_present,
         recommendation: rec,
-        error: err,
+        error: first_err,
+        auth_status,
+        auth_ok,
+        errors,
     }
 }
 
-/// Extract numeric major, minor, patch, and optional 4-digit MMDD snapshot from a model id.
-/// Example: `accounts/fireworks/models/deepseek-v4p1-flash-1214` -> (4, 1, 0, 1214, 1)
-/// Example: `accounts/fireworks/models/deepseek-v4p1-flash`      -> (4, 1, 0, 0, 0)
-priv fn parse_deepseek_flash_rank(id: str) -> Option<(u64, u64, u64, u64)> {
-    let lower = std.text.ascii_lower_str(id)
-    if !lower.contains("deepseek") || !lower.contains("flash") {
+pub fn check_proxy(base_url: str, api_key: str) -> ProxyCheckResult needs { std.sys.Process } {
+    let url = normalize_base_url(base_url)
+    let local_key_present = !api_key.is_empty()
+    let unauth = curl_get_models(url, "", 20u64, false)
+    let dummy = curl_get_models(url, "", 20u64, true)
+    let auth = if local_key_present {
+        curl_get_models(url, api_key, 20u64, false)
+    } else {
+        HttpResponse { status: 0u16, body: "", error: "" }
+    }
+    classify_proxy_check(url, local_key_present, unauth, dummy, auth)
+}
+
+pub fn check_proxy_parallel(base_url: str, api_key: str) -> ProxyCheckResult needs { std.sys.Process, std.tasks.Tasks } {
+    let url = normalize_base_url(base_url)
+    let local_key_present = !api_key.is_empty()
+    scope {
+        if local_key_present {
+            let u_url = url.clone()
+            let d_url = url.clone()
+            let a_url = url.clone()
+            let a_key = api_key.clone()
+            let t_unauth = fork { curl_get_models(u_url, "", 20u64, false) }
+            let t_dummy = fork { curl_get_models(d_url, "", 20u64, true) }
+            let t_auth = fork { curl_get_models(a_url, a_key, 20u64, false) }
+            let unauth = std.tasks.Task.join_ok(move t_unauth)
+            let dummy = std.tasks.Task.join_ok(move t_dummy)
+            let auth = std.tasks.Task.join_ok(move t_auth)
+            classify_proxy_check(url, true, unauth, dummy, auth)
+        } else {
+            let u_url = url.clone()
+            let d_url = url.clone()
+            let t_unauth = fork { curl_get_models(u_url, "", 20u64, false) }
+            let t_dummy = fork { curl_get_models(d_url, "", 20u64, true) }
+            let unauth = std.tasks.Task.join_ok(move t_unauth)
+            let dummy = std.tasks.Task.join_ok(move t_dummy)
+            let empty_auth = HttpResponse { status: 0u16, body: "", error: "" }
+            classify_proxy_check(url, false, unauth, dummy, empty_auth)
+        }
+    }
+}
+
+// ============================================================================
+// Fireworks /models JSON Parsing & Error Extraction
+// ============================================================================
+
+priv struct ModelEntry {
+    pub id: str
+    pub supports_tools: Option<bool>
+    pub supports_chat: Option<bool>
+    pub context_length: u64
+    pub created: i64
+}
+
+@derive(std.Json)
+priv struct ModelsCacheEntry {
+    pub base_url: str
+    pub fetched_at_ns: i64
+    pub body: str
+}
+
+/// Extract a human-readable error message from a Fireworks/OpenAI JSON error payload.
+priv fn extract_fireworks_error_message(body: str) -> Option<str> {
+    if body.is_empty() {
         return .None
     }
-    // Slice after "deepseek"
-    let ds_pos = lower.find("deepseek") ?? 0u64
-    let after = lower[ds_pos + 8u64..lower.len()]
-
-    let major: u64 = 0u64
-    let minor: u64 = 0u64
-    let snapshot: u64 = 0u64
-    let has_snapshot: u64 = 0u64
-
-    // Look for `-v<major>` or `-v<major>p<minor>`
-    let n = after.len()
-    let idx: u64 = 0u64
-    loop (i: u64 = 0u64) {
-        if i + 1u64 >= n { break }
-        if after.byte(i) == 'v' && after.byte(i + 1u64) >= '0' && after.byte(i + 1u64) <= '9' {
-            idx = i + 1u64
-            break
-        }
-        continue(i + 1u64)
-    }
-    if idx > 0u64 {
-        let p = idx
-        loop (j: u64 = p) {
-            if j >= n { p = j; break }
-            let b = after.byte(j)
-            if b >= '0' && b <= '9' {
-                major = major * 10u64 + (b - '0').to_u64()
-                continue(j + 1u64)
-            }
-            p = j
-            break
-        }
-        if p < n && (after.byte(p) == 'p' || after.byte(p) == '.') {
-            p += 1u64
-            loop (j: u64 = p) {
-                if j >= n { break }
-                let b = after.byte(j)
-                if b >= '0' && b <= '9' {
-                    minor = minor * 10u64 + (b - '0').to_u64()
-                    continue(j + 1u64)
-                }
-                break
-            }
-        }
-    }
-
-    // Check trailing digits after `-flash-` (e.g. `1214`, `1017`, `0731`).
-    match try { after.find("flash")? } {
-        .Ok(fp) => {
-            let tail = after[fp + 5u64..after.len()]
-            if tail.starts_with("-") && tail.len() > 1u64 {
-                let digits = tail[1u64..tail.len()]
-                let val: u64 = 0u64
-                let count: u64 = 0u64
-                loop (k: u64 = 0u64) {
-                    if k >= digits.len() { break }
-                    let b = digits.byte(k)
-                    if b >= '0' && b <= '9' {
-                        val = val * 10u64 + (b - '0').to_u64()
-                        count += 1u64
-                        continue(k + 1u64)
-                    }
-                    break
-                }
-                if count >= 4u64 {
-                    snapshot = val
-                    has_snapshot = 1u64
-                }
+    let c = std.json.Cursor.new(body)
+    let err_str = c.opt_str("error") catch { std.json.Bad { .. } => .None }
+    match err_str {
+        .Some(msg) => {
+            if !msg.is_empty() {
+                return .Some(msg)
             }
         },
-        .Err(_) => (),
+        .None => (),
     }
-    .Some((major, minor, has_snapshot, snapshot))
+    let err_obj = c.get_field("error") catch { std.json.Bad { .. } => .None }
+    match err_obj {
+        .Some(ec) => {
+            let msg_opt = ec.opt_str("message") catch { std.json.Bad { .. } => .None }
+            match msg_opt {
+                .Some(msg) => {
+                    if !msg.is_empty() {
+                        return .Some(msg)
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let top_msg = c.opt_str("message") catch { std.json.Bad { .. } => .None }
+    match top_msg {
+        .Some(msg) => {
+            if !msg.is_empty() {
+                return .Some(msg)
+            }
+        },
+        .None => (),
+    }
+    let detail = c.opt_str("detail") catch { std.json.Bad { .. } => .None }
+    match detail {
+        .Some(msg) => {
+            if !msg.is_empty() {
+                return .Some(msg)
+            }
+        },
+        .None => (),
+    }
+    .None
 }
 
-priv fn rank_greater(a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> bool {
-    if a.0 != b.0 { return a.0 > b.0 }
-    if a.1 != b.1 { return a.1 > b.1 }
-    if a.2 != b.2 { return a.2 > b.2 }
-    a.3 > b.3
-}
-
-pub fn resolve_latest_deepseek_flash(models_json: str) -> ModelResolution fails { SwarmError } {
+priv fn parse_models_entries(models_json: str) -> Vec<ModelEntry> fails { SwarmError } {
     let c = std.json.Cursor.new(models_json)
     let data_opt = c.get_field("data") catch {
-        e => { fail swarm_err("bad_json", "invalid /models JSON: ${e.format()}") }
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid /models JSON: ${e.format()}") }
     }
     let data_cur = match data_opt {
         .Some(dc) => dc,
-        .None => { fail swarm_err("bad_json", "/models response missing 'data' array") },
+        .None => {
+            match extract_fireworks_error_message(models_json) {
+                .Some(err_msg) => { fail swarm_err(ERR_HTTP, "Fireworks API error: ${err_msg}") },
+                .None => { fail swarm_err(ERR_BAD_JSON, "/models response missing 'data' array") },
+            }
+        },
     }
-    let candidates: Vec<str> = []
-    let best_id: str = ""
-    let best_rank: (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
-    let has_best: bool = false
+    let data_kind = data_cur.kind() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid /models 'data' field: ${e.format()}") }
+    }
+    if !(data_kind is .Array) {
+        fail swarm_err(ERR_BAD_JSON, "/models 'data' field is not a JSON array")
+    }
 
+    let entries: Vec<ModelEntry> = []
+    let seen = Set.new<str>()
     loop {
         let elem_opt = data_cur.next_elem() catch {
-            e => { fail swarm_err("bad_json", "invalid element in /models data array: ${e.format()}") }
+            e => { fail swarm_err(ERR_BAD_JSON, "invalid element in /models data array: ${e.format()}") }
         }
         let elem = match elem_opt {
             .Some(el) => el,
             .None => { break },
         }
-        let id = elem.opt_str("id") catch { _ => .None }
-        match id {
-            .Some(model_id) => {
-                match parse_deepseek_flash_rank(model_id) {
-                    .Some(rank) => {
-                        candidates.push(model_id.clone())
-                        if !has_best || rank_greater(rank, best_rank) || (rank == best_rank && model_id < best_id) {
-                            best_id = model_id
-                            best_rank = rank
-                            has_best = true
+        let elem_kind = elem.kind() catch { std.json.Bad { .. } => .Null }
+        if !(elem_kind is .Object) {
+            continue
+        }
+        let id_opt = elem.opt_str("id") catch { std.json.Bad { .. } => .None }
+        let model_id = match id_opt {
+            .Some(s) => s,
+            .None => { continue },
+        }
+        if model_id.is_empty() {
+            continue
+        }
+        if seen.contains(model_id) {
+            continue
+        }
+        seen.insert(model_id.clone())
+        let supports_tools = elem.opt_bool("supports_tools") catch { std.json.Bad { .. } => .None }
+        let supports_chat = elem.opt_bool("supports_chat") catch { std.json.Bad { .. } => .None }
+        let context_length = (elem.opt_u64("context_length") catch { std.json.Bad { .. } => .None }) ?? 0u64
+        let created = (elem.opt_i64("created") catch { std.json.Bad { .. } => .None }) ?? 0i64
+        entries.push(ModelEntry {
+            id: model_id,
+            supports_tools,
+            supports_chat,
+            context_length,
+            created,
+        })
+    }
+    entries
+}
+
+priv fn fetch_models_json(base_url: str, timeout_sec: u64) -> str needs { FireworksApi } fails { SwarmError } {
+    let resp = FireworksApi.list_models(base_url, timeout_sec)
+    if !resp.error.is_empty() {
+        fail swarm_err(ERR_HTTP, "GET /models failed: ${resp.error}")
+    }
+    if resp.status != 200u16 {
+        let detail = match extract_fireworks_error_message(resp.body) {
+            .Some(msg) => msg,
+            .None => truncate_text(resp.body, 512u64),
+        }
+        fail swarm_err(ERR_HTTP, "GET /models returned HTTP ${resp.status}: ${detail}")
+    }
+    resp.body
+}
+
+priv fn write_models_cache_best_effort(dir: str, cache_path: str, encoded: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(cache_path, std.bytes.of_str(encoded))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn fetch_models_cached(
+    base_url: str,
+    state_dir: str,
+    timeout_sec: u64,
+    ttl_sec: u64,
+) -> str needs { FireworksApi, std.sys.Fs, std.sys.Clock } fails { SwarmError } {
+    let norm_url = normalize_base_url(base_url)
+    let eff_dir = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR.clone() } else { state_dir.trim() }
+    let cache_path = "${eff_dir}/models-cache.json"
+    let now_ns = std.sys.Clock.wall().ns
+
+    if ttl_sec > 0u64 {
+        let cached_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(cache_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match cached_opt {
+            .Some(raw) => {
+                let entry_opt: Option<ModelsCacheEntry> = try {
+                    .Some(std.json.decode<ModelsCacheEntry>(raw)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                match entry_opt {
+                    .Some(entry) => {
+                        if entry.base_url == norm_url && !entry.body.is_empty() && now_ns >= entry.fetched_at_ns {
+                            let age_sec = ((now_ns - entry.fetched_at_ns) / 1000000000i64).to_u64()
+                            if age_sec < ttl_sec {
+                                return entry.body
+                            }
                         }
                     },
                     .None => (),
@@ -345,19 +827,1149 @@ pub fn resolve_latest_deepseek_flash(models_json: str) -> ModelResolution fails 
         }
     }
 
-    if !has_best {
-        fail swarm_err("no_matching_model", "no deepseek flash models found in Fireworks /models response")
+    let body = fetch_models_json(norm_url, timeout_sec)?
+    // Validate JSON before caching so corrupted error responses are never cached.
+    let _ = parse_models_entries(body)?
+    if ttl_sec > 0u64 {
+        let encoded = std.json.encode(ModelsCacheEntry {
+            base_url: norm_url,
+            fetched_at_ns: now_ns,
+            body: body.clone(),
+        })
+        let _saved = write_models_cache_best_effort(eff_dir, cache_path, encoded)
     }
-    ModelResolution { model: best_id, candidates }
+    body
+}
+
+// ============================================================================
+// Generalized Model & Speed Resolution (Zero Hardcoded Family Allowlist)
+// ============================================================================
+
+@derive(Copy, std.Eq)
+priv enum SourceKind {
+    Models,
+    Routers,
+    Other,
+}
+
+priv enum ParsedSpec {
+    Literal { id: str },
+    Auto,
+    Strong,
+    Query { family: str, speed: str, standard_only: bool },
+}
+
+priv struct ModelRank {
+    pub primary_tier: u64
+    pub flagship_tier: u64
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub has_snapshot: u64
+    pub snapshot_key: u64
+    pub router_purity: u64
+    pub variant_tier: u64
+    pub exact_match: u64
+    pub created: u64
+}
+
+priv struct RankedCandidate {
+    pub id: str
+    pub rank: ModelRank
+}
+
+priv fn classify_source(lower_id: str) -> SourceKind {
+    if lower_id.starts_with("accounts/fireworks/models/") || lower_id.contains("/models/") {
+        .Models
+    } else if lower_id.starts_with("accounts/fireworks/routers/") || lower_id.contains("/routers/") {
+        .Routers
+    } else {
+        .Other
+    }
+}
+
+priv fn split_hyphen_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            break
+        }
+        if s.byte(i) == '-' {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        if !is_ascii_digit(s.byte(i)) { break false }
+        continue(i + 1u64)
+    }
+}
+
+priv fn is_valid_speed_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0u64 {
+        return false
+    }
+    if tag.byte(0u64) == '-' || tag.byte(n - 1u64) == '-' {
+        return false
+    }
+    let prev_dash = false
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        let b = tag.byte(i)
+        if b == '-' {
+            if prev_dash { break false }
+            prev_dash = true
+        } else if is_ascii_lower(b) || is_ascii_digit(b) {
+            prev_dash = false
+        } else {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn is_literal_model_id(trimmed: str, lower: str) -> bool {
+    if trimmed.contains("@") {
+        return false
+    }
+    lower.starts_with("accounts/") || lower == "auto" || lower == "firerouter/auto"
+}
+
+priv fn parse_model_spec(raw_spec: str) -> ParsedSpec fails { SwarmError } {
+    let trimmed = raw_spec.trim()
+    if trimmed.is_empty() {
+        return .Query { family: "deepseek-flash", speed: "", standard_only: false }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if is_literal_model_id(trimmed, lower) {
+        return .Literal { id: trimmed.clone() }
+    }
+    let at_opt: Option<u64> = try { .Some(lower.find("@")?) } catch { NotFound => .None }
+    match at_opt {
+        .Some(at) => {
+            let fam_part = lower[0..at].trim()
+            let tag_part = lower[at + 1u64..lower.len()].trim()
+            if tag_part.is_empty() || tag_part.contains("@") {
+                fail swarm_err(ERR_BAD_ARGS, "invalid model spec '${raw_spec}': empty or malformed '@<tag>'")
+            }
+            if !is_valid_speed_tag(tag_part) {
+                fail swarm_err(ERR_BAD_ARGS, "invalid model tag '@${tag_part}' in '${raw_spec}': expected [a-z0-9-]+")
+            }
+            if fam_part.is_empty() {
+                if tag_part == "auto" {
+                    return .Auto
+                }
+                if tag_part == "strong" {
+                    return .Strong
+                }
+                if tag_part == "fast" || tag_part == "latest" {
+                    return .Query { family: "deepseek-flash", speed: "", standard_only: false }
+                }
+                if tag_part == "standard" {
+                    return .Query { family: "deepseek-flash", speed: "", standard_only: true }
+                }
+                return .Query { family: "deepseek-flash", speed: tag_part, standard_only: false }
+            }
+            if tag_part == "latest" {
+                return .Query { family: fam_part, speed: "", standard_only: false }
+            }
+            if tag_part == "standard" {
+                return .Query { family: fam_part, speed: "", standard_only: true }
+            }
+            .Query { family: fam_part, speed: tag_part, standard_only: false }
+        },
+        .None => {
+            .Query { family: lower, speed: "", standard_only: false }
+        },
+    }
+}
+
+priv fn is_size_or_quant_token(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2u64 {
+        return false
+    }
+    // e.g. `8b`, `30b`, `120b`, `2p4t`, `a3b`, `a95b`, `nvfp4`, `fp8`, `bf16`
+    let last = tok.byte(n - 1u64)
+    if (last == 'b' || last == 't') && is_ascii_digit(tok.byte(0u64)) {
+        return true
+    }
+    if tok.byte(0u64) == 'a' && last == 'b' && n >= 3u64 && is_ascii_digit(tok.byte(1u64)) {
+        return true
+    }
+    tok.starts_with("nvfp") || tok.starts_with("fp") || tok.starts_with("bf") || tok.starts_with("int")
+}
+
+/// Extract `(base_model_short_name, speed)` from any Fireworks model or router ID.
+/// Direct `models/` entries return `"standard"`; `auto`/`firerouter/auto` return `"auto"`;
+/// `routers/` entries recognize `-flex-spot`, `-us-spot`, `-ultrafast`, `-fast`, `-flex`,
+/// `-spot`, `-us`, prefix `spot-`, and any future dynamic `-<tag>` suffix.
+pub fn extract_base_model_and_speed(id: str) -> (str, str) {
+    let trimmed = id.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "auto" || lower == "firerouter/auto" {
+        return (trimmed.clone(), "auto")
+    }
+    let short = canonical_model_short_name(trimmed)
+    let short_lower = std.text.ascii_lower_str(short)
+    let src = classify_source(lower)
+    if !(src is .Routers) {
+        return (short, "standard")
+    }
+    let n = short.len()
+    if short_lower.ends_with("-flex-spot") && n > 10u64 {
+        return (short[0..n - 10u64].clone(), "flex-spot")
+    }
+    if short_lower.ends_with("-us-spot") && n > 8u64 {
+        return (short[0..n - 8u64].clone(), "us-spot")
+    }
+    if short_lower.ends_with("-ultrafast") && n > 10u64 {
+        return (short[0..n - 10u64].clone(), "ultrafast")
+    }
+    if short_lower.ends_with("-fast") && n > 5u64 {
+        return (short[0..n - 5u64].clone(), "fast")
+    }
+    if short_lower.ends_with("-flex") && n > 5u64 {
+        return (short[0..n - 5u64].clone(), "flex")
+    }
+    if short_lower.ends_with("-spot") && n > 5u64 {
+        return (short[0..n - 5u64].clone(), "spot")
+    }
+    if short_lower.ends_with("-us") && n > 3u64 {
+        return (short[0..n - 3u64].clone(), "us")
+    }
+    if short_lower.starts_with("spot-") && n > 5u64 {
+        return (short[5u64..n].clone(), "spot")
+    }
+    // Dynamic fallback for future `-<tag>` router suffixes (e.g. `routers/future-x9-turbo`).
+    let last_dash: Option<u64> = .None
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        if short.byte(i - 1u64) == '-' {
+            last_dash = .Some(i - 1u64)
+            break
+        }
+        continue(i - 1u64)
+    }
+    match last_dash {
+        .Some(pos) => {
+            if pos > 0u64 && pos + 1u64 < n {
+                let tail = short_lower[pos + 1u64..n].clone()
+                if !is_all_digits(tail) && !is_size_or_quant_token(tail) && is_valid_speed_tag(tail) {
+                    return (short[0..pos].clone(), tail)
+                }
+            }
+        },
+        .None => (),
+    }
+    (short, "router")
+}
+
+priv fn has_excluded_name_token(tokens: [str]) -> bool {
+    for tok in tokens {
+        if tok == "embedding"
+            || tok == "reranker"
+            || tok == "gguf"
+            || tok == "base"
+            || tok == "vl"
+            || tok == "vision"
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Capability-aware exclusion for symbolic queries:
+/// - Excludes entries with explicit `supports_tools: false`.
+/// - Does NOT exclude `supports_chat: false` when `supports_tools` is `true` or omitted.
+/// - Excludes embedding/reranker/gguf/base/vl/vision name tokens.
+priv fn is_excluded_entry(entry: ModelEntry, short_lower: str) -> bool {
+    if entry.supports_tools is .Some(false) {
+        return true
+    }
+    let tokens = split_hyphen_tokens(short_lower)
+    has_excluded_name_token(tokens)
+}
+
+/// Parse a whole version string `<major>[p|.<minor>[p|.<patch>]]` (no trailing junk).
+priv fn parse_version_digits(s: str) -> Option<(u64, u64, u64)> {
+    let n = s.len()
+    if n == 0u64 || !is_ascii_digit(s.byte(0u64)) {
+        return .None
+    }
+    // Reject 4-digit MMDD or 8-digit YYYYMMDD pure digit tokens from being parsed as versions.
+    if (n == 4u64 || n == 8u64) && is_all_digits(s) {
+        return .None
+    }
+    let major: u64 = 0u64
+    let minor: u64 = 0u64
+    let patch: u64 = 0u64
+    let pos: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n { pos = i; break }
+        let b = s.byte(i)
+        if is_ascii_digit(b) {
+            major = major * 10u64 + (b - '0').to_u64()
+            if major >= 100u64 { return .None }
+            continue(i + 1u64)
+        }
+        pos = i
+        break
+    }
+    if pos == n {
+        return .Some((major, 0u64, 0u64))
+    }
+    let sep1 = s.byte(pos)
+    if sep1 != 'p' && sep1 != '.' {
+        return .None
+    }
+    pos += 1u64
+    if pos >= n || !is_ascii_digit(s.byte(pos)) {
+        return .None
+    }
+    loop (i: u64 = pos) {
+        if i >= n { pos = i; break }
+        let b = s.byte(i)
+        if is_ascii_digit(b) {
+            minor = minor * 10u64 + (b - '0').to_u64()
+            if minor >= 1000u64 { return .None }
+            continue(i + 1u64)
+        }
+        pos = i
+        break
+    }
+    if pos == n {
+        return .Some((major, minor, 0u64))
+    }
+    let sep2 = s.byte(pos)
+    if sep2 != 'p' && sep2 != '.' {
+        return .None
+    }
+    pos += 1u64
+    if pos >= n || !is_ascii_digit(s.byte(pos)) {
+        return .None
+    }
+    loop (i: u64 = pos) {
+        if i >= n { pos = i; break }
+        let b = s.byte(i)
+        if is_ascii_digit(b) {
+            patch = patch * 10u64 + (b - '0').to_u64()
+            if patch >= 1000u64 { return .None }
+            continue(i + 1u64)
+        }
+        return .None
+    }
+    .Some((major, minor, patch))
+}
+
+/// Extract glued version from a family token like `qwen4`, `qwen3p8`, `hy4p1`.
+/// Requires at least 2 leading ASCII letters so `v2` / `k3` are not treated as family names.
+priv fn parse_glued_family_version(tok: str) -> Option<(u64, u64, u64)> {
+    let n = tok.len()
+    let split_at: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n { split_at = i; break }
+        if is_ascii_lower(tok.byte(i)) {
+            continue(i + 1u64)
+        }
+        split_at = i
+        break
+    }
+    if split_at < 2u64 || split_at >= n {
+        return .None
+    }
+    parse_version_digits(tok[split_at..n].clone())
+}
+
+/// Extract version `(major, minor, patch)` from tokens starting at `fam_idx`.
+/// Anchored at `fam_idx` so prefix tokens like `v2-` or `dev9-` before `deepseek` are ignored.
+priv fn extract_version(tokens: [str], fam_idx: u64) -> (u64, u64, u64) {
+    let n = tokens.len()
+    if fam_idx >= n {
+        return (0u64, 0u64, 0u64)
+    }
+    match parse_glued_family_version(tokens[fam_idx]) {
+        .Some(v) => { return v },
+        .None => (),
+    }
+    loop (i: u64 = fam_idx + 1u64) {
+        if i >= n { break (0u64, 0u64, 0u64) }
+        let tok = tokens[i]
+        // Prefixed single-letter version token: `v4p1`, `v4.1`, `k3p2`, `m4`, `x9`, `r1`.
+        if tok.len() >= 2u64 && is_ascii_lower(tok.byte(0u64)) && is_ascii_digit(tok.byte(1u64)) {
+            match parse_version_digits(tok[1u64..tok.len()].clone()) {
+                .Some(v) => { break v },
+                .None => (),
+            }
+        }
+        // Bare numeric version token: `5p4`, `3p5`, `3`, `2`, `1`.
+        match parse_version_digits(tok) {
+            .Some(v) => { break v },
+            .None => (),
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4u64 == 0u64 && y % 100u64 != 0u64) || (y % 400u64 == 0u64)
+}
+
+priv fn max_days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        if year == 0u64 || is_leap_year(year) { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else if month >= 1u64 && month <= 12u64 {
+        31u64
+    } else {
+        0u64
+    }
+}
+
+/// Parse an exact 4-digit calendar-valid MMDD or 8-digit calendar-valid YYYYMMDD snapshot token.
+/// Rejects 3-digit (`731`), 5-digit (`12014`), and invalid calendar dates (`9999`, `1301`, `0230`, `0000`).
+/// Note: MMDD-only dates compare numerically (`1231 > 0102`); 8-digit YYYYMMDD dates handle year boundaries (`20250102 > 20241231`).
+priv fn parse_snapshot_token(tok: str) -> Option<u64> {
+    if !is_all_digits(tok) {
+        return .None
+    }
+    let n = tok.len()
+    if n == 4u64 {
+        let val = std.num.parse_u64(tok) ?? 0u64
+        let mm = val / 100u64
+        let dd = val % 100u64
+        let max_d = max_days_in_month(0u64, mm)
+        if mm >= 1u64 && mm <= 12u64 && dd >= 1u64 && dd <= max_d {
+            return .Some(val)
+        }
+        return .None
+    }
+    if n == 8u64 {
+        let val = std.num.parse_u64(tok) ?? 0u64
+        let yyyy = val / 10000u64
+        let mm = (val / 100u64) % 100u64
+        let dd = val % 100u64
+        let max_d = max_days_in_month(yyyy, mm)
+        if yyyy >= 2000u64 && yyyy <= 2100u64 && mm >= 1u64 && mm <= 12u64 && dd >= 1u64 && dd <= max_d {
+            return .Some(val)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn extract_snapshot(tokens: [str], start_idx: u64) -> (u64, u64) {
+    let n = tokens.len()
+    let best: u64 = 0u64
+    let found: u64 = 0u64
+    loop (i: u64 = start_idx) {
+        if i >= n { break }
+        match parse_snapshot_token(tokens[i]) {
+            .Some(v) => {
+                if found == 0u64 || v > best {
+                    best = v
+                    found = 1u64
+                }
+            },
+            .None => (),
+        }
+        continue(i + 1u64)
+    }
+    (found, best)
+}
+
+priv fn is_flash_tier(tokens: [str]) -> bool {
+    for tok in tokens {
+        if tok == "flash" || tok == "mini" || tok == "lite" || tok == "nano" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_flagship_tier(tokens: [str]) -> bool {
+    for tok in tokens {
+        if tok == "max" || tok == "pro" || tok == "ultra" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compute_variant_tier(tokens: [str]) -> u64 {
+    if is_flagship_tier(tokens) {
+        3u64
+    } else if is_flash_tier(tokens) {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+priv fn token_matches_query(cand_tok: str, query_tok: str) -> bool {
+    if cand_tok == query_tok {
+        return true
+    }
+    // Allow glued-version prefix match like `qwen` matching `qwen4` / `qwen3p8`, `hy` matching `hy4p1`.
+    if cand_tok.starts_with(query_tok) && cand_tok.len() > query_tok.len() {
+        let next_b = cand_tok.byte(query_tok.len())
+        return is_ascii_digit(next_b)
+    }
+    false
+}
+
+/// Match a family/model query against a model's base short name (lowercased).
+/// Returns `(fam_idx, exact_match_score)` on match.
+priv fn match_family_query(base_lower: str, base_tokens: [str], query: str) -> Option<(u64, u64)> {
+    if base_lower == query {
+        return .Some((0u64, 2u64))
+    }
+    let q_tokens = split_hyphen_tokens(query)
+    if q_tokens.is_empty() || base_tokens.is_empty() {
+        return .None
+    }
+    let q0 = q_tokens[0u64]
+    let fam_idx: Option<u64> = .None
+    loop (i: u64 = 0u64) {
+        if i >= base_tokens.len() { break }
+        if token_matches_query(base_tokens[i], q0) {
+            fam_idx = .Some(i)
+            break
+        }
+        continue(i + 1u64)
+    }
+    let first_idx = match fam_idx {
+        .Some(idx) => idx,
+        .None => { return .None },
+    }
+    let search_from = first_idx + 1u64
+    loop (qi: u64 = 1u64) {
+        if qi >= q_tokens.len() { break }
+        let qt = q_tokens[qi]
+        let found: Option<u64> = .None
+        loop (bi: u64 = search_from) {
+            if bi >= base_tokens.len() { break }
+            if token_matches_query(base_tokens[bi], qt) {
+                found = .Some(bi)
+                break
+            }
+            continue(bi + 1u64)
+        }
+        match found {
+            .Some(pos) => { search_from = pos + 1u64 },
+            .None => { return .None },
+        }
+        continue(qi + 1u64)
+    }
+    let exact_score = if first_idx == 0u64 { 1u64 } else { 0u64 }
+    .Some((first_idx, exact_score))
+}
+
+/// Match a router entry against a dynamic speed tag.
+/// Returns purity score: `2` = exact pure suffix (`-spot` for `spot`, `-flex-spot` for `flex-spot`),
+/// `1` = compound match (`-flex-spot` / `-us-spot` for `spot`, `-flex-spot` for `flex`),
+/// `0` = prefix match (`spot-deepseek-v4-flash` for `spot`).
+priv fn match_router_tag(short_lower: str, detected_speed: str, tag: str) -> Option<(u64, str)> {
+    let suffix = "-${tag}"
+    if short_lower.ends_with(suffix) && short_lower.len() > suffix.len() {
+        let stripped = short_lower[0..short_lower.len() - suffix.len()].clone()
+        let purity = if detected_speed == tag { 2u64 } else { 1u64 }
+        return .Some((purity, stripped))
+    }
+    let prefix = "${tag}-"
+    if short_lower.starts_with(prefix) && short_lower.len() > prefix.len() {
+        let stripped = short_lower[prefix.len()..short_lower.len()].clone()
+        return .Some((0u64, stripped))
+    }
+    let infix = "-${tag}-"
+    if short_lower.contains(infix) {
+        let (base_name, _) = extract_base_model_and_speed("accounts/fireworks/routers/${short_lower}")
+        return .Some((1u64, std.text.ascii_lower_str(base_name)))
+    }
+    .None
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_ranked_candidates(a: RankedCandidate, b: RankedCandidate) -> Ordering {
+    let c0 = cmp_u64_desc(a.rank.primary_tier, b.rank.primary_tier)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = cmp_u64_desc(a.rank.flagship_tier, b.rank.flagship_tier)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = cmp_u64_desc(a.rank.major, b.rank.major)
+    if !(c2 is .Equal) { return c2 }
+    let c3 = cmp_u64_desc(a.rank.minor, b.rank.minor)
+    if !(c3 is .Equal) { return c3 }
+    let c4 = cmp_u64_desc(a.rank.patch, b.rank.patch)
+    if !(c4 is .Equal) { return c4 }
+    let c5 = cmp_u64_desc(a.rank.has_snapshot, b.rank.has_snapshot)
+    if !(c5 is .Equal) { return c5 }
+    let c6 = cmp_u64_desc(a.rank.snapshot_key, b.rank.snapshot_key)
+    if !(c6 is .Equal) { return c6 }
+    let c7 = cmp_u64_desc(a.rank.router_purity, b.rank.router_purity)
+    if !(c7 is .Equal) { return c7 }
+    let c8 = cmp_u64_desc(a.rank.variant_tier, b.rank.variant_tier)
+    if !(c8 is .Equal) { return c8 }
+    let c9 = cmp_u64_desc(a.rank.exact_match, b.rank.exact_match)
+    if !(c9 is .Equal) { return c9 }
+    let c10 = cmp_u64_desc(a.rank.created, b.rank.created)
+    if !(c10 is .Equal) { return c10 }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn finalize_ranked(mut ranked: Vec<RankedCandidate>, err_msg: str) -> ModelResolution fails { SwarmError } {
+    if ranked.is_empty() {
+        fail swarm_err(ERR_NO_MODEL, err_msg)
+    }
+    ranked.sort_by(|a, b| compare_ranked_candidates(a, b))
+    let candidates: Vec<str> = []
+    for item in ranked {
+        candidates.push(item.id.clone())
+    }
+    let best = candidates[0u64].clone()
+    ModelResolution { model: best, candidates }
+}
+
+priv fn created_u64(created: i64) -> u64 {
+    if created > 0i64 { created.to_u64() } else { 0u64 }
+}
+
+/// Resolve a family + optional speed query against parsed `/models` entries.
+/// For `@latest` (`speed == ""` and `!standard_only`), strictly prefers `models/` when any
+/// `models/` match exists and falls back to `routers/` only when zero `models/` match.
+priv fn resolve_query_entries(
+    entries: [ModelEntry],
+    family: str,
+    speed: str,
+    standard_only: bool,
+    allow_router_fallback: bool,
+) -> ModelResolution fails { SwarmError } {
+    let model_ranked: Vec<RankedCandidate> = []
+    let router_ranked: Vec<RankedCandidate> = []
+
+    for entry in entries {
+        let lower_id = std.text.ascii_lower_str(entry.id)
+        let src = classify_source(lower_id)
+        if src is .Other {
+            continue
+        }
+        let short_lower = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
+        if is_excluded_entry(entry, short_lower) {
+            continue
+        }
+        let (base_name, detected_speed) = extract_base_model_and_speed(entry.id)
+        let base_lower = std.text.ascii_lower_str(base_name)
+
+        if !speed.is_empty() {
+            // Router speed tag requested: consider ONLY `routers/`.
+            if !(src is .Routers) {
+                continue
+            }
+            match match_router_tag(short_lower, detected_speed, speed) {
+                .Some((purity, stripped_base)) => {
+                    let eff_base = if base_lower.len() <= stripped_base.len() && !base_lower.is_empty() {
+                        base_lower
+                    } else {
+                        stripped_base
+                    }
+                    let base_tokens = split_hyphen_tokens(eff_base)
+                    match match_family_query(eff_base, base_tokens, family) {
+                        .Some((fam_idx, exact_score)) => {
+                            let (maj, min, pat) = extract_version(base_tokens, fam_idx)
+                            let (has_snap, snap_val) = extract_snapshot(base_tokens, fam_idx)
+                            let v_tier = compute_variant_tier(base_tokens)
+                            router_ranked.push(RankedCandidate {
+                                id: entry.id.clone(),
+                                rank: ModelRank {
+                                    primary_tier: 0u64,
+                                    flagship_tier: 0u64,
+                                    major: maj,
+                                    minor: min,
+                                    patch: pat,
+                                    has_snapshot: has_snap,
+                                    snapshot_key: snap_val,
+                                    router_purity: purity,
+                                    variant_tier: v_tier,
+                                    exact_match: exact_score,
+                                    created: created_u64(entry.created),
+                                },
+                            })
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        } else {
+            // `@latest` or `@standard`: prefer `models/` over `routers/`.
+            if (src is .Routers) && (standard_only || !allow_router_fallback) {
+                continue
+            }
+            let base_tokens = split_hyphen_tokens(base_lower)
+            match match_family_query(base_lower, base_tokens, family) {
+                .Some((fam_idx, exact_score)) => {
+                    let (maj, min, pat) = extract_version(base_tokens, fam_idx)
+                    let (has_snap, snap_val) = extract_snapshot(base_tokens, fam_idx)
+                    let v_tier = compute_variant_tier(base_tokens)
+                    let cand = RankedCandidate {
+                        id: entry.id.clone(),
+                        rank: ModelRank {
+                            primary_tier: 0u64,
+                            flagship_tier: 0u64,
+                            major: maj,
+                            minor: min,
+                            patch: pat,
+                            has_snapshot: has_snap,
+                            snapshot_key: snap_val,
+                            router_purity: 0u64,
+                            variant_tier: v_tier,
+                            exact_match: exact_score,
+                            created: created_u64(entry.created),
+                        },
+                    }
+                    if src is .Models {
+                        model_ranked.push(move cand)
+                    } else {
+                        router_ranked.push(move cand)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+
+    if !speed.is_empty() {
+        return finalize_ranked(
+            mut router_ranked,
+            "no matching Fireworks router for '${family}@${speed}'",
+        )?
+    }
+    if !model_ranked.is_empty() {
+        return finalize_ranked(
+            mut model_ranked,
+            "no matching Fireworks model for '${family}'",
+        )?
+    }
+    if !standard_only && allow_router_fallback && !router_ranked.is_empty() {
+        return finalize_ranked(
+            mut router_ranked,
+            "no matching Fireworks model for '${family}'",
+        )?
+    }
+    fail swarm_err(ERR_NO_MODEL, "no matching Fireworks model for '${family}'")
+}
+
+priv fn resolve_strong_entries(entries: [ModelEntry]) -> ModelResolution fails { SwarmError } {
+    let ranked: Vec<RankedCandidate> = []
+    for entry in entries {
+        let lower_id = std.text.ascii_lower_str(entry.id)
+        if !(classify_source(lower_id) is .Models) {
+            continue
+        }
+        let short_lower = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
+        if is_excluded_entry(entry, short_lower) {
+            continue
+        }
+        let tokens = split_hyphen_tokens(short_lower)
+        let is_non_flash = if is_flash_tier(tokens) { 0u64 } else { 1u64 }
+        let flagship = if is_flagship_tier(tokens) {
+            2u64
+        } else if is_non_flash == 1u64 {
+            1u64
+        } else {
+            0u64
+        }
+        let (maj, min, pat) = extract_version(tokens, 0u64)
+        let (has_snap, snap_val) = extract_snapshot(tokens, 0u64)
+        ranked.push(RankedCandidate {
+            id: entry.id.clone(),
+            rank: ModelRank {
+                primary_tier: is_non_flash,
+                flagship_tier: flagship,
+                major: maj,
+                minor: min,
+                patch: pat,
+                has_snapshot: has_snap,
+                snapshot_key: snap_val,
+                router_purity: 0u64,
+                variant_tier: compute_variant_tier(tokens),
+                exact_match: 0u64,
+                created: created_u64(entry.created),
+            },
+        })
+    }
+    finalize_ranked(mut ranked, "no eligible Fireworks models found for '@strong'")?
+}
+
+priv fn resolve_auto_entries(entries: [ModelEntry]) -> ModelResolution fails { SwarmError } {
+    let firerouter_id = ""
+    let bare_auto_id = ""
+    for entry in entries {
+        let lower = std.text.ascii_lower_str(entry.id)
+        if lower == "firerouter/auto" && firerouter_id.is_empty() {
+            firerouter_id = entry.id.clone()
+        } else if lower == "auto" && bare_auto_id.is_empty() {
+            bare_auto_id = entry.id.clone()
+        }
+    }
+    let candidates: Vec<str> = []
+    if !firerouter_id.is_empty() {
+        candidates.push(firerouter_id)
+    }
+    if !bare_auto_id.is_empty() {
+        candidates.push(bare_auto_id)
+    }
+    // Fallback / failover tail: latest deepseek-flash direct models (no router-only fallback).
+    let fallback_res: Result<ModelResolution, SwarmError> = try {
+        .Ok(resolve_query_entries(entries, "deepseek-flash", "", true, false)?)
+    } catch {
+        e => .Err(e),
+    }
+    match fallback_res {
+        .Ok(fb) => {
+            for cid in fb.candidates {
+                push_unique_str(mut candidates, cid)
+            }
+        },
+        .Err(_) => (),
+    }
+    if candidates.is_empty() {
+        fail swarm_err(ERR_NO_MODEL, "no auto router or fallback deepseek-flash model found in Fireworks /models response")
+    }
+    let best = candidates[0u64].clone()
+    ModelResolution { model: best, candidates }
+}
+
+/// Resolve any Fireworks model/router spec against a `/models` JSON response.
+/// Supports literal IDs, empty/`@fast`/`@latest`/`@standard`/`@strong`/`@auto`,
+/// and dynamic `<family>[@<speed>]` queries across all Fireworks models and routers.
+pub fn resolve_model_spec(models_json: str, spec: str) -> ModelResolution fails { SwarmError } {
+    let parsed = parse_model_spec(spec)?
+    match parsed {
+        .Literal { id } => {
+            let candidates: Vec<str> = [id.clone()]
+            ModelResolution { model: id, candidates }
+        },
+        .Auto => {
+            let entries = parse_models_entries(models_json)?
+            resolve_auto_entries(entries)?
+        },
+        .Strong => {
+            let entries = parse_models_entries(models_json)?
+            resolve_strong_entries(entries)?
+        },
+        .Query { family, speed, standard_only } => {
+            let entries = parse_models_entries(models_json)?
+            resolve_query_entries(entries, family, speed, standard_only, true)?
+        },
+    }
+}
+
+/// Resolve a model spec combined with an explicit speed tier (e.g. `standard`, `fast`,
+/// `ultrafast`, `flex`, `spot`, `flex-spot`, `us`, `us-spot`, `auto`, or any future tag).
+pub fn resolve_model_with_speed(models_json: str, model_spec: str, speed: str) -> ModelResolution fails { SwarmError } {
+    let spd = std.text.ascii_lower_str(speed.trim())
+    let raw = model_spec.trim()
+    if spd.is_empty() {
+        return resolve_model_spec(models_json, raw)?
+    }
+    if !is_valid_speed_tag(spd) {
+        fail swarm_err(ERR_BAD_ARGS, "invalid speed '${speed}': expected [a-z0-9-]+")
+    }
+    if raw.is_empty() {
+        if spd == "auto" {
+            return resolve_model_spec(models_json, "@auto")?
+        }
+        return resolve_model_spec(models_json, "deepseek-flash@${spd}")?
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    if is_literal_model_id(raw, lower) {
+        return switch_model_speed(models_json, raw, spd)?
+    }
+    if lower == "@strong" {
+        let base_res = resolve_model_spec(models_json, "@strong")?
+        if spd == "standard" || spd == "latest" {
+            return base_res
+        }
+        return switch_model_speed(models_json, base_res.model, spd)?
+    }
+    if lower == "@auto" {
+        if spd == "auto" {
+            return resolve_model_spec(models_json, "@auto")?
+        }
+        return resolve_model_spec(models_json, "deepseek-flash@${spd}")?
+    }
+    let at_opt: Option<u64> = try { .Some(lower.find("@")?) } catch { NotFound => .None }
+    let fam = match at_opt {
+        .Some(at) => {
+            let f = lower[0..at].trim()
+            if f.is_empty() { "deepseek-flash" } else { f }
+        },
+        .None => lower,
+    }
+    resolve_model_spec(models_json, "${fam}@${spd}")?
+}
+
+/// Switch a currently selected model or router ID to a different speed tier
+/// (e.g. `models/deepseek-v4p1-flash-1214` <-> `routers/deepseek-v4p1-flash-1214-ultrafast`,
+/// `routers/kimi-k3p1-pro-spot` -> `models/kimi-k3p1-pro` for `"standard"`).
+pub fn switch_model_speed(models_json: str, current_model: str, new_speed: str) -> ModelResolution fails { SwarmError } {
+    let cur = current_model.trim()
+    let spd = std.text.ascii_lower_str(new_speed.trim())
+    if cur.is_empty() {
+        fail swarm_err(ERR_BAD_ARGS, "current_model cannot be empty")
+    }
+    if !is_valid_speed_tag(spd) {
+        fail swarm_err(ERR_BAD_ARGS, "invalid speed '${new_speed}': expected [a-z0-9-]+")
+    }
+    let entries = parse_models_entries(models_json)?
+    if spd == "auto" {
+        return resolve_auto_entries(entries)?
+    }
+    let (base_name, _) = extract_base_model_and_speed(cur)
+    let target_base = std.text.ascii_lower_str(base_name)
+    let ranked: Vec<RankedCandidate> = []
+
+    for entry in entries {
+        let lower_id = std.text.ascii_lower_str(entry.id)
+        let src = classify_source(lower_id)
+        if spd == "standard" || spd == "latest" {
+            if !(src is .Models) {
+                continue
+            }
+            let cand_short = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
+            if cand_short == target_base {
+                ranked.push(RankedCandidate {
+                    id: entry.id.clone(),
+                    rank: ModelRank {
+                        primary_tier: 1u64,
+                        flagship_tier: 0u64,
+                        major: 0u64,
+                        minor: 0u64,
+                        patch: 0u64,
+                        has_snapshot: 0u64,
+                        snapshot_key: 0u64,
+                        router_purity: 2u64,
+                        variant_tier: 0u64,
+                        exact_match: 2u64,
+                        created: created_u64(entry.created),
+                    },
+                })
+            }
+        } else {
+            if !(src is .Routers) {
+                continue
+            }
+            let short_lower = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
+            let (cand_base, detected_speed) = extract_base_model_and_speed(entry.id)
+            let cand_base_lower = std.text.ascii_lower_str(cand_base)
+            match match_router_tag(short_lower, detected_speed, spd) {
+                .Some((purity, stripped_base)) => {
+                    if cand_base_lower == target_base || stripped_base == target_base {
+                        ranked.push(RankedCandidate {
+                            id: entry.id.clone(),
+                            rank: ModelRank {
+                                primary_tier: 1u64,
+                                flagship_tier: 0u64,
+                                major: 0u64,
+                                minor: 0u64,
+                                patch: 0u64,
+                                has_snapshot: 0u64,
+                                snapshot_key: 0u64,
+                                router_purity: purity,
+                                variant_tier: 0u64,
+                                exact_match: if cand_base_lower == target_base { 2u64 } else { 1u64 },
+                                created: created_u64(entry.created),
+                            },
+                        })
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    finalize_ranked(mut ranked, "no '${spd}' speed tier found for model '${cur}'")?
+}
+
+priv fn speed_sort_order(speed: str) -> u64 {
+    if speed == "standard" { 0u64 }
+    else if speed == "fast" { 1u64 }
+    else if speed == "ultrafast" { 2u64 }
+    else if speed == "flex" { 3u64 }
+    else if speed == "spot" { 4u64 }
+    else if speed == "flex-spot" { 5u64 }
+    else if speed == "us" { 6u64 }
+    else if speed == "us-spot" { 7u64 }
+    else if speed == "auto" { 8u64 }
+    else { 9u64 }
+}
+
+/// List all available speed tiers for a given model ID, short name, or family query.
+pub fn list_speeds_for_model(models_json: str, model_query: str) -> Vec<str> fails { SwarmError } {
+    let q = model_query.trim()
+    if q.is_empty() {
+        fail swarm_err(ERR_BAD_ARGS, "model_query cannot be empty")
+    }
+    let entries = parse_models_entries(models_json)?
+    let (q_base, _) = extract_base_model_and_speed(q)
+    let q_lower = std.text.ascii_lower_str(q_base)
+
+    let exact_speeds: Vec<str> = []
+    let family_speeds: Vec<str> = []
+    for entry in entries {
+        let lower_id = std.text.ascii_lower_str(entry.id)
+        let src = classify_source(lower_id)
+        let short_lower = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
+        let (base_name, spd) = extract_base_model_and_speed(entry.id)
+        let base_lower = std.text.ascii_lower_str(base_name)
+        if base_lower == q_lower || lower_id == std.text.ascii_lower_str(q) {
+            push_unique_str(mut exact_speeds, spd)
+        } else if !(src is .Other) && !is_excluded_entry(entry, short_lower) {
+            let base_tokens = split_hyphen_tokens(base_lower)
+            if match_family_query(base_lower, base_tokens, q_lower) is .Some(_) {
+                push_unique_str(mut family_speeds, spd)
+            }
+        }
+    }
+    let speeds = if !exact_speeds.is_empty() { exact_speeds } else { family_speeds }
+    speeds.sort_by(|a, b| {
+        let oa = speed_sort_order(a)
+        let ob = speed_sort_order(b)
+        if oa < ob {
+            .Less
+        } else if oa > ob {
+            .Greater
+        } else {
+            std.text.cmp(a, b)
+        }
+    })
+    speeds
+}
+
+/// Backward-compatible wrapper resolving the latest DeepSeek Flash snapshot from `models/`.
+pub fn resolve_latest_deepseek_flash(models_json: str) -> ModelResolution fails { SwarmError } {
+    resolve_model_with_speed(models_json, "deepseek-flash", "")?
+}
+
+pub fn fetch_and_resolve_spec(
+    base_url: str,
+    spec: str,
+    timeout_sec: u64,
+) -> ModelResolution needs { FireworksApi } fails { SwarmError } {
+    let parsed = parse_model_spec(spec)?
+    match parsed {
+        .Literal { id } => {
+            let candidates: Vec<str> = [id.clone()]
+            return ModelResolution { model: id, candidates }
+        },
+        _ => (),
+    }
+    let body = fetch_models_json(base_url, timeout_sec)?
+    if spec == "deepseek-flash@latest" {
+        resolve_latest_deepseek_flash(body)?
+    } else {
+        resolve_model_spec(body, spec)?
+    }
 }
 
 pub fn fetch_and_resolve_model(base_url: str, timeout_sec: u64) -> ModelResolution needs { FireworksApi } fails { SwarmError } {
-    let resp = FireworksApi.list_models(base_url, timeout_sec)
-    if !resp.error.is_empty() {
-        fail swarm_err("http", "GET /models failed: ${resp.error}")
+    fetch_and_resolve_spec(base_url, "deepseek-flash@latest", timeout_sec)?
+}
+
+pub fn fetch_models_filtered(
+    base_url: str,
+    family_filter: str,
+    speed_filter: str,
+    tools_only: bool,
+    timeout_sec: u64,
+) -> ModelListReport needs { FireworksApi } fails { SwarmError } {
+    let norm_url = normalize_base_url(base_url)
+    let body = fetch_models_json(norm_url, timeout_sec)?
+    let entries = parse_models_entries(body)?
+    let fam_q = std.text.ascii_lower_str(family_filter.trim())
+    let spd_q = std.text.ascii_lower_str(speed_filter.trim())
+    if !spd_q.is_empty() && !is_valid_speed_tag(spd_q) {
+        fail swarm_err(ERR_BAD_ARGS, "invalid speed filter '${speed_filter}': expected [a-z0-9-]+")
     }
-    if resp.status != 200u16 {
-        fail swarm_err("http", "GET /models returned HTTP ${resp.status}: ${truncate_text(resp.body, 512u64)}")
+
+    let models: Vec<str> = []
+    for entry in entries {
+        let lower_id = std.text.ascii_lower_str(entry.id)
+        let short_lower = std.text.ascii_lower_str(canonical_model_short_name(entry.id))
+        if tools_only && is_excluded_entry(entry, short_lower) {
+            continue
+        }
+        let (base_name, detected_speed) = extract_base_model_and_speed(entry.id)
+        let base_lower = std.text.ascii_lower_str(base_name)
+        if !fam_q.is_empty() {
+            let base_tokens = split_hyphen_tokens(base_lower)
+            let matched = (match_family_query(base_lower, base_tokens, fam_q) is .Some(_)) || lower_id.contains(fam_q)
+            if !matched {
+                continue
+            }
+        }
+        if !spd_q.is_empty() {
+            let spd_match = if detected_speed == spd_q {
+                true
+            } else if classify_source(lower_id) is .Routers {
+                match_router_tag(short_lower, detected_speed, spd_q) is .Some(_)
+            } else {
+                false
+            }
+            if !spd_match {
+                continue
+            }
+        }
+        models.push(entry.id.clone())
     }
-    resolve_latest_deepseek_flash(resp.body)?
+    models.sort_by(|a, b| std.text.cmp(a, b))
+    ModelListReport {
+        base_url: norm_url,
+        total: models.len(),
+        models,
+    }
+}
+
+pub fn fetch_models_list(
+    base_url: str,
+    family_filter: str,
+    timeout_sec: u64,
+) -> ModelListReport needs { FireworksApi } fails { SwarmError } {
+    fetch_models_filtered(base_url, family_filter, "", false, timeout_sec)?
 }
