@@ -1,43 +1,149 @@
 namespace fw_swarm
 
 test "resolve_confined_path allows relative paths and rejects escapes" {
-    let root = "/tmp/fw-swarm-test-root"
-    let ok1 = resolve_confined_path(root, "src/lib.rs")?
-    assert ok1 == "/tmp/fw-swarm-test-root/src/lib.rs"
+    provide { std.sys.Host } {
+        let root = "/tmp/fw-swarm-test-root"
+        let ok1 = resolve_confined_path(root, "src/lib.rs")?
+        assert ok1 == "/tmp/fw-swarm-test-root/src/lib.rs"
 
-    let ok2 = resolve_confined_path(root, ".")?
-    assert ok2 == "/tmp/fw-swarm-test-root"
+        let ok2 = resolve_confined_path(root, ".")?
+        assert ok2 == "/tmp/fw-swarm-test-root"
 
-    let esc1 = try { resolve_confined_path(root, "../outside.txt")? }
-    assert esc1.is_err()
+        let esc1 = try { resolve_confined_path(root, "../outside.txt")? }
+        assert esc1.is_err()
 
-    let esc2 = try { resolve_confined_path(root, "src/../../outside.txt")? }
-    assert esc2.is_err()
+        let esc2 = try { resolve_confined_path(root, "src/../../outside.txt")? }
+        assert esc2.is_err()
 
-    let esc3 = try { resolve_confined_path(root, "/etc/passwd")? }
-    assert esc3.is_err()
+        let esc3 = try { resolve_confined_path(root, "/etc/passwd")? }
+        assert esc3.is_err()
 
-    let nul = try { resolve_confined_path(root, "a\0b")? }
-    assert nul.is_err()
+        let nul = try { resolve_confined_path(root, "a\0b")? }
+        assert nul.is_err()
+    }
 }
 
-test "tool_schemas_json gates write tools by mode" {
+test "resolve_confined_path handles relative workspace root '.'" {
+    provide { std.sys.Host } {
+        let cwd = std.path.resolve(".")?
+        let root_res = resolve_confined_path(".", ".")?
+        assert root_res == cwd
+
+        let file_res = resolve_confined_path(".", "tools.blood")?
+        assert file_res == std.path.join_in(std.path.PathFlavor.Posix, cwd, "tools.blood")
+
+        let esc = try { resolve_confined_path(".", "../outside.txt")? }
+        assert esc.is_err()
+
+        let rd = execute_tool_req(ToolExecRequest {
+            mode: "read-only",
+            workspace: ".",
+            tool_name: "read_file",
+            args_json: "{\"path\":\"tools.blood\",\"start_line\":1,\"end_line\":1}",
+        })
+        assert !rd.is_error
+        assert rd.output.contains("1: namespace fw_swarm")
+    }
+}
+
+test "symlink escapes are blocked for read, write, dangling write, grep, and glob" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let outer = std.r#test.TempDir.with_prefix("fw-swarm-outer-")?
+        defer outer.close_quiet()
+        let ws = std.r#test.TempDir.with_prefix("fw-swarm-ws-")?
+        defer ws.close_quiet()
+
+        let outer_secret = std.path.join_in(flavor, outer.path(), "secret.txt")
+        std.sys.write_text(outer_secret, "TOPSECRET_SYMLINK_DATA\n")?
+
+        let ws_root = ws.path()
+        let ws_inside = std.path.join_in(flavor, ws_root, "inside.txt")
+        std.sys.write_text(ws_inside, "safe content\n")?
+
+        std.sys.Fs.symlink(outer_secret, std.path.join_in(flavor, ws_root, "link_secret.txt"))?
+        std.sys.Fs.symlink(outer.path(), std.path.join_in(flavor, ws_root, "link_outer_dir"))?
+        let dangling_target = std.path.join_in(flavor, outer.path(), "dangling_target.txt")
+        std.sys.Fs.symlink(dangling_target, std.path.join_in(flavor, ws_root, "link_dangling.txt"))?
+        std.sys.Fs.symlink("inside.txt", std.path.join_in(flavor, ws_root, "link_inside.txt"))?
+
+        // Symlink to outside file blocked on read
+        let rd_esc = execute_tool("read-only", ws_root, "read_file", "{\"path\":\"link_secret.txt\"}")
+        assert rd_esc.is_error
+        assert rd_esc.output.contains("escapes workspace root")
+
+        // Symlink to outside file blocked on write
+        let wr_esc = execute_tool("worktree", ws_root, "write_file", "{\"path\":\"link_secret.txt\",\"content\":\"pwn\"}")
+        assert wr_esc.is_error
+        assert wr_esc.output.contains("escapes workspace root")
+
+        // Dangling symlink pointing outside blocked on write
+        let dang_wr = execute_tool("worktree", ws_root, "write_file", "{\"path\":\"link_dangling.txt\",\"content\":\"pwn\"}")
+        assert dang_wr.is_error
+        assert dang_wr.output.contains("escapes workspace root")
+        assert !(std.sys.Fs.exists(dangling_target)?)
+
+        // Write through symlinked directory pointing outside blocked
+        let dir_wr = execute_tool("worktree", ws_root, "write_file", "{\"path\":\"link_outer_dir/new.txt\",\"content\":\"pwn\"}")
+        assert dir_wr.is_error
+        assert dir_wr.output.contains("escapes workspace root")
+        assert !(std.sys.Fs.exists(std.path.join_in(flavor, outer.path(), "new.txt"))?)
+
+        // Direct grep on escaping symlink blocked
+        let gr_esc = execute_tool("read-only", ws_root, "grep", "{\"pattern\":\"TOPSECRET\",\"path\":\"link_secret.txt\"}")
+        assert gr_esc.is_error
+        assert gr_esc.output.contains("escapes workspace root")
+
+        let gr_dir_esc = execute_tool("read-only", ws_root, "grep", "{\"pattern\":\"TOPSECRET\",\"path\":\"link_outer_dir\"}")
+        assert gr_dir_esc.is_error
+        assert gr_dir_esc.output.contains("escapes workspace root")
+
+        // Recursive grep on workspace root must not follow escaping symlinks
+        let gr_root = execute_tool("read-only", ws_root, "grep", "{\"pattern\":\"TOPSECRET_SYMLINK_DATA\"}")
+        assert !gr_root.is_error
+        assert gr_root.output == "(no matches)"
+
+        // Glob must not leak escaping symlinks
+        let gl = execute_tool("read-only", ws_root, "glob", "{\"pattern\":\"*.txt\"}")
+        assert !gl.is_error
+        assert gl.output.contains("inside.txt")
+        assert !gl.output.contains("link_secret.txt")
+        assert !gl.output.contains("link_dangling.txt")
+        assert !gl.output.contains("secret.txt")
+
+        // Symlink confined inside workspace is allowed
+        let rd_ok = execute_tool("read-only", ws_root, "read_file", "{\"path\":\"link_inside.txt\"}")
+        assert !rd_ok.is_error
+        assert rd_ok.output.contains("1: safe content")
+    }
+}
+
+test "tool_schemas_json gates write tools by mode and emits valid JSON" {
     let ro = tool_schemas_json("read-only")
+    let _ro_parsed = std.json.Value.parse(ro)?
     assert ro.contains("\"read_file\"")
     assert ro.contains("\"list_files\"")
+    assert ro.contains("\"glob\"")
     assert ro.contains("\"grep\"")
+    assert ro.contains("\"literal\"")
+    assert ro.contains("\"files_with_matches\"")
+    assert ro.contains("\"max_matches\"")
     assert ro.contains("\"finish\"")
     assert !ro.contains("\"write_file\"")
     assert !ro.contains("\"edit_file\"")
+    assert !ro.contains("\"multi_edit\"")
     assert !ro.contains("\"run_bash\"")
 
     let wt = tool_schemas_json("worktree")
+    let _wt_parsed = std.json.Value.parse(wt)?
+    assert wt.contains("\"glob\"")
     assert wt.contains("\"write_file\"")
     assert wt.contains("\"edit_file\"")
+    assert wt.contains("\"multi_edit\"")
     assert wt.contains("\"run_bash\"")
 }
 
-test "read-only mode blocks write_file, edit_file, and run_bash" {
+test "read-only mode blocks write_file, edit_file, multi_edit, and run_bash" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("fw-swarm-ro-")?
         defer dir.close_quiet()
@@ -46,11 +152,16 @@ test "read-only mode blocks write_file, edit_file, and run_bash" {
 
         let rd = execute_tool("read-only", root, "read_file", "{\"path\":\"hello.txt\"}")
         assert !rd.is_error
-        assert rd.output.contains("hi there")
+        assert rd.output.contains("1: hi there")
+        assert rd.output.contains("[lines 1-1 of 1] [EOF]")
 
         let ls = execute_tool("read-only", root, "list_files", "{}")
         assert !ls.is_error
         assert ls.output.contains("hello.txt")
+
+        let gl = execute_tool("read-only", root, "glob", "{\"pattern\":\"*.txt\"}")
+        assert !gl.is_error
+        assert gl.output.contains("hello.txt")
 
         let gr = execute_tool("read-only", root, "grep", "{\"pattern\":\"there\"}")
         assert !gr.is_error
@@ -64,9 +175,315 @@ test "read-only mode blocks write_file, edit_file, and run_bash" {
         assert ef.is_error
         assert ef.output.contains("disabled in read-only")
 
+        let me = execute_tool("read-only", root, "multi_edit", "{\"path\":\"hello.txt\",\"edits\":[{\"target\":\"hi\",\"replacement\":\"bye\"}]}")
+        assert me.is_error
+        assert me.output.contains("disabled in read-only")
+
         let rb = execute_tool("read-only", root, "run_bash", "{\"command\":\"echo nope\"}")
         assert rb.is_error
         assert rb.output.contains("disabled in read-only")
+    }
+}
+
+test "read_file emits line numbers, footers, truncation hints, and validates ranges" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-read-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+
+        std.sys.write_text(std.path.join_in(flavor, root, "sample.txt"), "one\ntwo\nthree\nfour\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, "empty.txt"), "")?
+
+        // Whole file always has 1-based line numbers + footer + EOF
+        let full = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\"}")
+        assert !full.is_error
+        assert full.output == "1: one\n2: two\n3: three\n4: four\n[lines 1-4 of 4] [EOF]"
+
+        // Sub-range before EOF omits [EOF]
+        let sub = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":2,\"end_line\":3}")
+        assert !sub.is_error
+        assert sub.output == "2: two\n3: three\n[lines 2-3 of 4]"
+
+        // Empty file gives clear message
+        let emp = execute_tool("read-only", root, "read_file", "{\"path\":\"empty.txt\"}")
+        assert !emp.is_error
+        assert emp.output.contains("empty file")
+
+        // start_line > total gives clear message
+        let past = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":99}")
+        assert !past.is_error
+        assert past.output.contains("exceeds file length")
+
+        // Bad ranges rejected
+        let bad_order = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":4,\"end_line\":2}")
+        assert bad_order.is_error
+        assert bad_order.output.contains("exceeds end_line")
+
+        let bad_neg = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":-1}")
+        assert bad_neg.is_error
+        assert bad_neg.output.contains("non-negative integer")
+
+        let bad_zero = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"start_line\":0}")
+        assert bad_zero.is_error
+        assert bad_zero.output.contains(">= 1")
+
+        let bad_type = execute_tool("read-only", root, "read_file", "{\"path\":\"sample.txt\",\"end_line\":\"abc\"}")
+        assert bad_type.is_error
+        assert bad_type.output.contains("non-negative integer")
+
+        // Large file triggers truncation footer with start_line=<N>
+        let big = std.bytes.Bytes.new()
+        loop (i: u64 = 1u64) {
+            if i > 400u64 { break }
+            big.push_str("line_${i}_01234567890123456789012345678901234567890123456789\n")
+            continue(i + 1u64)
+        }
+        std.sys.write_text(std.path.join_in(flavor, root, "big.txt"), big.to_str() ?? "")?
+        let trunc = execute_tool("read-only", root, "read_file", "{\"path\":\"big.txt\"}")
+        assert !trunc.is_error
+        assert trunc.output.len() <= TOOL_OUTPUT_MAX_BYTES
+        assert trunc.output.contains("1: line_1_")
+        assert trunc.output.contains("of 400]")
+        assert trunc.output.contains("truncated — call read_file with start_line=")
+    }
+}
+
+test "edit_file requires replacement, guards ambiguity, supports replace_all, and writes atomically" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-edit-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let file_path = std.path.join_in(flavor, root, "code.txt")
+        std.sys.write_text(file_path, "foo bar\nfoo baz\nfoo qux\n")?
+
+        // Missing replacement must fail rather than silently deleting target
+        let no_rep = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"bar\"}")
+        assert no_rep.is_error
+        assert no_rep.output.contains("replacement")
+        assert std.sys.Fs.read_text(file_path)? == "foo bar\nfoo baz\nfoo qux\n"
+
+        // Non-string replacement must fail
+        let bad_rep = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"bar\",\"replacement\":123}")
+        assert bad_rep.is_error
+        assert bad_rep.output.contains("must be a string")
+
+        // Multiple occurrences rejected when replace_all is omitted/false
+        let ambig = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"foo\",\"replacement\":\"FOO\"}")
+        assert ambig.is_error
+        assert ambig.output.contains("3 occurrences")
+        assert ambig.output.contains("replace_all")
+        assert std.sys.Fs.read_text(file_path)? == "foo bar\nfoo baz\nfoo qux\n"
+
+        // replace_all: true replaces all 3 occurrences
+        let all_ok = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\"foo\",\"replacement\":\"FOO\",\"replace_all\":true}")
+        assert !all_ok.is_error
+        assert std.sys.Fs.read_text(file_path)? == "FOO bar\nFOO baz\nFOO qux\n"
+
+        // Explicit empty replacement deletes unique match
+        let del_ok = execute_tool("worktree", root, "edit_file", "{\"path\":\"code.txt\",\"target\":\" bar\",\"replacement\":\"\"}")
+        assert !del_ok.is_error
+        assert std.sys.Fs.read_text(file_path)? == "FOO\nFOO baz\nFOO qux\n"
+    }
+}
+
+test "multi_edit applies multiple edits atomically and rolls back on failure" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-medit-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let file_path = std.path.join_in(flavor, root, "doc.txt")
+        std.sys.write_text(file_path, "alpha=1\nbeta=2\ngamma=3\n")?
+
+        // Second edit fails -> file on disk must remain completely unchanged
+        let bad = execute_tool(
+            "worktree",
+            root,
+            "multi_edit",
+            "{\"path\":\"doc.txt\",\"edits\":[{\"target\":\"alpha=1\",\"replacement\":\"alpha=10\"},{\"target\":\"missing\",\"replacement\":\"x\"}]}",
+        )
+        assert bad.is_error
+        assert bad.output.contains("edit #2")
+        assert std.sys.Fs.read_text(file_path)? == "alpha=1\nbeta=2\ngamma=3\n"
+
+        // All edits valid -> written once atomically
+        let ok = execute_tool(
+            "worktree",
+            root,
+            "multi_edit",
+            "{\"path\":\"doc.txt\",\"edits\":[{\"target\":\"alpha=1\",\"replacement\":\"alpha=10\"},{\"target\":\"gamma=3\",\"replacement\":\"gamma=30\"}]}",
+        )
+        assert !ok.is_error
+        assert ok.output.contains("applied 2 edits")
+        assert std.sys.Fs.read_text(file_path)? == "alpha=10\nbeta=2\ngamma=30\n"
+    }
+}
+
+test "glob matches wildcards and excludes repo/state directories" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-glob-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, "docs/sub"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".fw-swarm/run1"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".blood"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".custom-state"))?
+
+        std.sys.write_text(std.path.join_in(flavor, root, "main.blood"), "fn main() {}\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, "src/lib.blood"), "fn lib() {}\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, "README.md"), "# root\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, "docs/sub/guide.md"), "# guide\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".git/ignored.blood"), "x\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".fw-swarm/run1/state.blood"), "x\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".blood/cache.blood"), "x\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".custom-state/hidden.blood"), "x\n")?
+
+        let g1 = execute_tool_req(ToolExecRequest {
+            mode: "read-only",
+            workspace: root.clone(),
+            tool_name: "glob",
+            args_json: "{\"pattern\":\"*.blood\"}",
+            state_dir: ".custom-state",
+        })
+        assert !g1.is_error
+        assert g1.output.contains("main.blood")
+        assert g1.output.contains("src/lib.blood")
+        assert !g1.output.contains(".git/")
+        assert !g1.output.contains(".fw-swarm/")
+        assert !g1.output.contains(".blood/")
+        assert !g1.output.contains(".custom-state/")
+
+        let g2 = execute_tool("read-only", root, "glob", "{\"pattern\":\"**/*.md\"}")
+        assert !g2.is_error
+        assert g2.output.contains("README.md")
+        assert g2.output.contains("docs/sub/guide.md")
+        assert !g2.output.contains("main.blood")
+    }
+}
+
+test "grep supports literal, files_with_matches, max_matches, and excludes state/build dirs" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fws-grep-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".fw-swarm"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".blood"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".my-state"))?
+
+        std.sys.write_text(std.path.join_in(flavor, root, "a.txt"), "needle(1)\nneedle(2)\nneedle(3)\nneedle(4)\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, "b.txt"), "a+b literal match\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".fw-swarm/log.txt"), "needle(secret)\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".blood/tmp.txt"), "needle(secret)\n")?
+        std.sys.write_text(std.path.join_in(flavor, root, ".my-state/tmp.txt"), "needle(secret)\n")?
+
+        // Excludes .fw-swarm, .blood, and custom state_dir
+        let g_excl = execute_tool_req(ToolExecRequest {
+            mode: "read-only",
+            workspace: root.clone(),
+            tool_name: "grep",
+            args_json: "{\"pattern\":\"needle\"}",
+            state_dir: ".my-state",
+        })
+        assert !g_excl.is_error
+        assert g_excl.output.contains("a.txt")
+        assert !g_excl.output.contains("needle(secret)")
+        assert !g_excl.output.contains(".fw-swarm/")
+        assert !g_excl.output.contains(".blood/")
+        assert !g_excl.output.contains(".my-state/")
+
+        // literal: true matches regex metacharacters verbatim
+        let g_lit = execute_tool("read-only", root, "grep", "{\"pattern\":\"a+b\",\"literal\":true}")
+        assert !g_lit.is_error
+        assert g_lit.output.contains("b.txt")
+        assert g_lit.output.contains("a+b literal match")
+
+        // files_with_matches: true emits only file paths
+        let g_files = execute_tool("read-only", root, "grep", "{\"pattern\":\"needle\",\"files_with_matches\":true}")
+        assert !g_files.is_error
+        assert g_files.output.contains("a.txt")
+        assert !g_files.output.contains("needle(1)")
+
+        // max_matches caps result count
+        let g_cap = execute_tool_req(ToolExecRequest {
+            mode: "read-only",
+            workspace: root.clone(),
+            tool_name: "grep",
+            args_json: "{\"pattern\":\"needle\",\"max_matches\":2}",
+            state_dir: ".my-state",
+        })
+        assert !g_cap.is_error
+        assert g_cap.output.contains("needle(1)")
+        assert g_cap.output.contains("needle(2)")
+        assert !g_cap.output.contains("needle(3)")
+    }
+}
+
+test "run_bash truncates stdout/stderr with head+tail and rejects invalid timeout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fws-bash-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+
+        // Negative or non-int timeout must error clearly
+        let bad_neg = execute_tool("worktree", root, "run_bash", "{\"command\":\"echo hi\",\"timeout_sec\":-5}")
+        assert bad_neg.is_error
+        assert bad_neg.output.contains("non-negative integer")
+
+        let bad_str = execute_tool("worktree", root, "run_bash", "{\"command\":\"echo hi\",\"timeout_sec\":\"fast\"}")
+        assert bad_str.is_error
+        assert bad_str.output.contains("non-negative integer")
+
+        // Large stdout preserves BOTH head marker and tail marker via truncate_head_tail
+        let args = "{\"command\":\"printf 'HEAD_MARKER\\\\n'; python3 -c 'print(chr(120)*25000)'; printf 'TAIL_ERROR_MARKER\\\\n'\"}"
+        let res = execute_tool("worktree", root, "run_bash", args)
+        assert !res.is_error
+        assert res.output.contains("HEAD_MARKER")
+        assert res.output.contains("TAIL_ERROR_MARKER")
+        assert res.output.contains("[truncated")
+
+        // Independent stderr truncation preserves trailing compiler/error marker
+        let err_args = "{\"command\":\"printf 'OUT_HEAD\\\\n'; python3 -c 'print(chr(97)*12000)'; python3 -c 'import sys; sys.stderr.write(chr(69)*12000 + chr(10) + chr(90)*8)'\"}"
+        let res2 = execute_tool("worktree", root, "run_bash", err_args)
+        assert !res2.is_error
+        assert res2.output.contains("OUT_HEAD")
+        assert res2.output.contains("ZZZZZZZZ")
+        assert res2.output.contains("[truncated")
+    }
+}
+
+test "execute_tool_req rejects invalid and non-object JSON arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-json-")?
+        defer dir.close_quiet()
+        let root = dir.path()
+
+        let arr = execute_tool("read-only", root, "list_files", "[1, 2, 3]")
+        assert arr.is_error
+        assert arr.output.contains("JSON object")
+
+        let str_arg = execute_tool("read-only", root, "list_files", "\"hello\"")
+        assert str_arg.is_error
+        assert str_arg.output.contains("JSON object")
+
+        let malformed = execute_tool("read-only", root, "read_file", "{bad json")
+        assert malformed.is_error
+        assert malformed.output.contains("invalid JSON")
+
+        let trailing = execute_tool("read-only", root, "list_files", "{} trailing")
+        assert trailing.is_error
+        assert trailing.output.contains("trailing")
+
+        let wrong_type = execute_tool("read-only", root, "read_file", "{\"path\":123}")
+        assert wrong_type.is_error
+        assert wrong_type.output.contains("must be a string")
     }
 }
 
@@ -84,7 +501,7 @@ test "worktree mode executes write, edit, and bash safely inside workspace" {
 
         let rd = execute_tool("worktree", root, "read_file", "{\"path\":\"sub/note.txt\"}")
         assert !rd.is_error
-        assert rd.output == "alpha gamma\n"
+        assert rd.output == "1: alpha gamma\n[lines 1-1 of 1] [EOF]"
 
         let rb = execute_tool("worktree", root, "run_bash", "{\"command\":\"cat sub/note.txt\"}")
         assert !rb.is_error

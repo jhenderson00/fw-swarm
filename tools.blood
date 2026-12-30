@@ -7,6 +7,18 @@ pub struct ToolOutcome {
     pub finish_summary: str
 }
 
+priv struct EditOp {
+    target: str
+    replacement: str
+    replace_all: bool
+}
+
+priv const GLOB_MAX_RESULTS: u64 = 500u64
+priv const GREP_DEFAULT_MAX_MATCHES: u64 = 200u64
+priv const GREP_HARD_MAX_MATCHES: u64 = 1000u64
+priv const READ_FOOTER_RESERVE: u64 = 160u64
+priv const BASH_HEADER_RESERVE: u64 = 256u64
+
 pub fn tool_ok(move output: str) -> ToolOutcome {
     ToolOutcome { output, is_error: false, finished: false, finish_summary: "" }
 }
@@ -25,23 +37,29 @@ pub fn tool_schemas_json(mode: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("[")
     // read_file
-    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file relative to the workspace root.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path.\"},\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-based start line.\"},\"end_line\":{\"type\":\"integer\",\"description\":\"Optional 1-based inclusive end line.\"}},\"required\":[\"path\"]}}}")
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file relative to the workspace root with 1-based line numbers and a [lines A-B of TOTAL] footer.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative path.\"},\"start_line\":{\"type\":\"integer\",\"description\":\"Optional 1-based start line (>= 1).\"},\"end_line\":{\"type\":\"integer\",\"description\":\"Optional 1-based inclusive end line (>= start_line).\"}},\"required\":[\"path\"]}}}")
     // list_files
     b.push_str(",")
     b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List files and directories under a workspace-relative directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative directory path (defaults to '.').\"}}}}}")
+    // glob
+    b.push_str(",")
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"glob\",\"description\":\"Recursively list workspace-relative file paths matching a glob pattern (supports *, ?, **; excludes .git, node_modules, .fw-swarm, .blood, dist, target).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern (e.g. '*.blood', '**/*.md', 'src/*.rs').\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace-relative directory to search under (defaults to '.').\"}},\"required\":[\"pattern\"]}}}")
     // grep
     b.push_str(",")
-    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"grep\",\"description\":\"Search files for a literal or regex pattern under a workspace-relative directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Pattern to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace-relative path (defaults to '.').\"}},\"required\":[\"pattern\"]}}}")
+    b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"grep\",\"description\":\"Recursively search files for a regex (or literal) pattern under a workspace-relative path (excludes .git, node_modules, .fw-swarm, .blood, dist, target).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Pattern to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional workspace-relative path (defaults to '.').\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as a fixed literal string (-F) instead of extended regex (-E); default false.\"},\"files_with_matches\":{\"type\":\"boolean\",\"description\":\"Return only matching file paths (-l); default false.\"},\"max_matches\":{\"type\":\"integer\",\"description\":\"Maximum matches to return (default 200, max 1000).\"}},\"required\":[\"pattern\"]}}}")
     if !read_only {
         // write_file
         b.push_str(",")
-        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Create or overwrite a UTF-8 text file inside the workspace.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file contents to write.\"}},\"required\":[\"path\",\"content\"]}}}")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Create or atomically overwrite a UTF-8 text file inside the workspace.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file contents to write.\"}},\"required\":[\"path\",\"content\"]}}}")
         // edit_file
         b.push_str(",")
-        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace an exact substring inside a workspace file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"target\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"replacement\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"path\",\"target\",\"replacement\"]}}}")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace an exact substring inside a workspace file atomically. Requires a unique match unless replace_all is true.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"target\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"replacement\":{\"type\":\"string\",\"description\":\"Replacement text (required; may be empty to delete).\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences instead of requiring a unique match (default false).\"}},\"required\":[\"path\",\"target\",\"replacement\"]}}}")
+        // multi_edit
+        b.push_str(",")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"multi_edit\",\"description\":\"Apply multiple exact text replacements to a single workspace file atomically. All edits are validated in order in memory before writing once.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Workspace-relative file path.\"},\"edits\":{\"type\":\"array\",\"description\":\"Ordered list of edits to apply sequentially in memory.\",\"items\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Exact text to replace.\"},\"replacement\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences for this edit (default false).\"}},\"required\":[\"target\",\"replacement\"]}}},\"required\":[\"path\",\"edits\"]}}}")
         // run_bash
         b.push_str(",")
-        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"run_bash\",\"description\":\"Execute a shell command with cwd pinned to the workspace worktree.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Optional timeout in seconds (default 60).\"}},\"required\":[\"command\"]}}}")
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":\"run_bash\",\"description\":\"Execute a shell command with cwd pinned to the workspace worktree.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Optional timeout in seconds (default 60, max 300).\"}},\"required\":[\"command\"]}}}")
     }
     // finish
     b.push_str(",")
@@ -50,70 +68,451 @@ pub fn tool_schemas_json(mode: str) -> str {
     b.to_str() ?? "[]"
 }
 
-/// Strictly confines `rel_path` within `workspace_root`.
-/// Rejects empty paths, NUL bytes, absolute paths outside the root, and any `..` escape.
-pub fn resolve_confined_path(workspace_root: str, rel_path: str) -> str fails { SwarmError } {
-    if workspace_root.is_empty() {
-        fail swarm_err("tool", "workspace root is empty")
-    }
-    if rel_path.contains("\0") {
-        fail swarm_err("tool", "path contains NUL byte")
-    }
-    let norm_root = std.path.normalize(workspace_root)
-    let cleaned_rel = if rel_path.trim().is_empty() { "." } else { rel_path.trim() }
+priv fn is_confined_posix(canon_root: str, candidate: str) -> bool {
     let flavor = std.path.PathFlavor.Posix
-    let joined = if std.path.is_abs_in(flavor, cleaned_rel) {
-        std.path.normalize_in(flavor, cleaned_rel)
-    } else {
-        std.path.normalize_in(flavor, std.path.join_in(flavor, norm_root, cleaned_rel))
-    }
-    if joined == norm_root || std.path.is_under_in(flavor, joined, norm_root) {
-        return joined
-    }
-    fail swarm_err("tool", "path escapes workspace root: ${rel_path}")
+    candidate == canon_root || std.path.is_under_in(flavor, candidate, canon_root)
 }
 
+priv fn is_write_tool(name: str) -> bool {
+    name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "run_bash"
+}
+
+priv fn verify_ancestor_confined(canon_root: str, lex_target: str, rel_path: str) -> str needs { std.sys.Fs } fails { SwarmError } {
+    let flavor = std.path.PathFlavor.Posix
+    let cur = lex_target.clone()
+    let suffix_parts: Vec<str> = []
+    loop {
+        let exists_cur = try { std.sys.Fs.exists(cur)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail swarm_err(ERR_TOOL, "could not inspect ancestor ${path}: ${kind.message()}")
+            }
+        }
+        if exists_cur {
+            let resolved_anc = try { std.path.resolve(cur)? } catch {
+                std.sys.IoError { kind, path } => {
+                    fail swarm_err(ERR_TOOL, "could not resolve ancestor ${path}: ${kind.message()}")
+                }
+            }
+            if !is_confined_posix(canon_root, resolved_anc) {
+                fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+            }
+            let out = resolved_anc
+            let n = suffix_parts.len()
+            loop (i: u64 = n) {
+                if i == 0u64 { break }
+                out = std.path.join_in(flavor, out, suffix_parts[i - 1u64])
+                continue(i - 1u64)
+            }
+            let norm_out = std.path.normalize_in(flavor, out)
+            if !is_confined_posix(canon_root, norm_out) {
+                fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+            }
+            return norm_out
+        }
+        let name = try { std.path.file_name_in(flavor, cur)? } catch {
+            std.NotFound => { break }
+        }
+        suffix_parts.push(name)
+        let parent = try { std.path.parent_in(flavor, cur)? } catch {
+            std.NotFound => { break }
+        }
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+    fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+}
+
+/// Strictly confines `rel_path` within `workspace_root`.
+/// Absolutizes relative roots (such as `"."`), canonicalizes existing paths and symlinks,
+/// checks dangling symlinks via `lstat`, and rejects NUL bytes, outside absolute paths,
+/// and any `..` or symlink escape.
+pub fn resolve_confined_path(workspace_root: str, rel_path: str) -> str needs { std.sys.Fs } fails { SwarmError } {
+    let root_in = workspace_root.trim()
+    if root_in.is_empty() {
+        fail swarm_err(ERR_TOOL, "workspace root is empty")
+    }
+    if root_in.contains("\0") {
+        fail swarm_err(ERR_TOOL, "workspace root contains NUL byte")
+    }
+    if rel_path.contains("\0") {
+        fail swarm_err(ERR_TOOL, "path contains NUL byte")
+    }
+    let flavor = std.path.PathFlavor.Posix
+    let root_exists = try { std.sys.Fs.exists(root_in)? } catch {
+        std.sys.IoError { kind, path } => {
+            fail swarm_err(ERR_TOOL, "could not inspect workspace root ${path}: ${kind.message()}")
+        }
+    }
+    let canon_root = if root_exists {
+        try { std.path.resolve(root_in)? } catch {
+            std.sys.IoError { kind, path } => {
+                fail swarm_err(ERR_TOOL, "could not resolve workspace root ${path}: ${kind.message()}")
+            }
+        }
+    } else if std.path.is_abs_in(flavor, root_in) {
+        std.path.normalize_in(flavor, root_in)
+    } else {
+        let cwd = try { std.path.resolve(".")? } catch {
+            std.sys.IoError { kind, path } => {
+                fail swarm_err(ERR_TOOL, "could not resolve current directory ${path}: ${kind.message()}")
+            }
+        }
+        std.path.normalize_in(flavor, std.path.anchor_in(flavor, cwd, root_in))
+    }
+
+    let cleaned_rel = if rel_path.trim().is_empty() { "." } else { rel_path.trim() }
+    let rel_is_abs = std.path.is_abs_in(flavor, cleaned_rel)
+
+    if !root_exists {
+        let lex_joined = if rel_is_abs {
+            std.path.normalize_in(flavor, cleaned_rel)
+        } else {
+            std.path.normalize_in(flavor, std.path.join_in(flavor, canon_root, cleaned_rel))
+        }
+        if is_confined_posix(canon_root, lex_joined) {
+            return lex_joined
+        }
+        fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+    }
+
+    let raw_candidate = if rel_is_abs {
+        cleaned_rel.clone()
+    } else {
+        std.path.join_in(flavor, canon_root, cleaned_rel)
+    }
+    let lex_joined = std.path.normalize_in(flavor, raw_candidate)
+    if !rel_is_abs && !is_confined_posix(canon_root, lex_joined) {
+        fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+    }
+
+    match try { std.path.resolve(raw_candidate)? } {
+        .Ok(resolved) => {
+            if is_confined_posix(canon_root, resolved) {
+                return resolved
+            }
+            fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+        },
+        .Err(err) => {
+            if !(err.kind is std.sys.IoKind.NotFound) {
+                fail swarm_err(ERR_TOOL, "could not resolve path ${rel_path}: ${err.kind.message()}")
+            }
+        },
+    }
+
+    // Check lstat on the normalized target: reject dangling symlinks whose target cannot be resolved safely.
+    match try { std.sys.Fs.lstat(lex_joined)? } {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                let resolved_link = try { std.path.resolve(lex_joined)? } catch {
+                    std.sys.IoError { .. } => {
+                        fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+                    }
+                }
+                if is_confined_posix(canon_root, resolved_link) {
+                    return resolved_link
+                }
+                fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+            }
+        },
+        .Err(err) => {
+            if !(err.kind is std.sys.IoKind.NotFound) && !(err.kind is std.sys.IoKind.NotDir) {
+                fail swarm_err(ERR_TOOL, "could not inspect path ${rel_path}: ${err.kind.message()}")
+            }
+        },
+    }
+
+    // Try resolving the normalized candidate (handles missing intermediate dirs before `..`).
+    match try { std.path.resolve(lex_joined)? } {
+        .Ok(resolved) => {
+            if is_confined_posix(canon_root, resolved) {
+                return resolved
+            }
+            fail swarm_err(ERR_TOOL, "path escapes workspace root: ${rel_path}")
+        },
+        .Err(err) => {
+            if !(err.kind is std.sys.IoKind.NotFound) {
+                fail swarm_err(ERR_TOOL, "could not resolve path ${rel_path}: ${err.kind.message()}")
+            }
+        },
+    }
+
+    verify_ancestor_confined(canon_root, lex_joined, rel_path)?
+}
+
+// --- JSON argument helpers (explicit std.json.Bad handling, zero silent_catch) ---
+
+priv fn req_str_arg(cur: std.json.Cursor, key: str, tool: str, allow_empty: bool) -> str fails { SwarmError } {
+    let field_opt = try { cur.get_field(key)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail swarm_err(ERR_TOOL, "${tool}: invalid JSON reading '${key}' at byte ${at} (expected ${expected})")
+        }
+    }
+    let val_cur = match field_opt {
+        .Some(vc) => vc,
+        .None => { fail swarm_err(ERR_TOOL, "${tool} requires '${key}'") },
+    }
+    let s = try { val_cur.as_str()? } catch {
+        std.json.Bad { .. } => {
+            fail swarm_err(ERR_TOOL, "${tool}: '${key}' must be a string")
+        }
+    }
+    if !allow_empty && s.is_empty() {
+        fail swarm_err(ERR_TOOL, "${tool} requires non-empty '${key}'")
+    }
+    s
+}
+
+priv fn opt_str_arg(tool: str, cur: std.json.Cursor, key: str, fallback: str) -> str fails { SwarmError } {
+    let val_opt = try { cur.opt_str(key)? } catch {
+        std.json.Bad { .. } => {
+            fail swarm_err(ERR_TOOL, "${tool}: '${key}' must be a string")
+        }
+    }
+    val_opt ?? fallback.clone()
+}
+
+priv fn opt_u64_arg(cur: std.json.Cursor, key: str, tool: str) -> Option<u64> fails { SwarmError } {
+    try { cur.opt_u64(key)? } catch {
+        std.json.Bad { .. } => {
+            fail swarm_err(ERR_TOOL, "${tool}: '${key}' must be a non-negative integer")
+        }
+    }
+}
+
+priv fn opt_bool_arg(cur: std.json.Cursor, key: str, tool: str, fallback: bool) -> bool fails { SwarmError } {
+    let val_opt = try { cur.opt_bool(key)? } catch {
+        std.json.Bad { .. } => {
+            fail swarm_err(ERR_TOOL, "${tool}: '${key}' must be a boolean")
+        }
+    }
+    val_opt ?? fallback
+}
+
+// --- Shared exclusion and glob matching helpers ---
+
+priv fn excluded_dir_names(state_dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(".git")
+    out.push("node_modules")
+    out.push(".fw-swarm")
+    out.push(".blood")
+    out.push("dist")
+    out.push("target")
+    let trimmed = state_dir.trim()
+    if !trimmed.is_empty() {
+        let flavor = std.path.PathFlavor.Posix
+        let norm = std.path.normalize_in(flavor, trimmed)
+        match std.path.file_name_view_in(flavor, norm) {
+            .Some(bv) => {
+                let base = bv.to_owned()
+                if !base.is_empty() && base != "." && base != ".." && base != "/" {
+                    push_unique_str(mut out, base)
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn str_in_vec(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn glob_match_seg(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let sn = text.len()
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let star_pi: u64 = pn + 1u64
+    let star_si: u64 = 0u64
+    loop {
+        if pi < pn && pat.byte(pi) == '*' {
+            star_pi = pi
+            star_si = si
+            pi += 1u64
+        } else if pi < pn && si < sn && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(si)) {
+            pi += 1u64
+            si += 1u64
+        } else if star_pi <= pn && si < sn {
+            star_si += 1u64
+            si = star_si
+            pi = star_pi + 1u64
+        } else {
+            break
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == pn && si == sn
+}
+
+priv fn glob_match_segs(pat_segs: Vec<str>, text_segs: Vec<str>) -> bool {
+    let pn = pat_segs.len()
+    let tn = text_segs.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: u64 = pn + 1u64
+    let star_ti: u64 = 0u64
+    loop {
+        if pi < pn && pat_segs[pi] == "**" {
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if pi < pn && ti < tn && glob_match_seg(pat_segs[pi], text_segs[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if star_pi <= pn && ti < tn {
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi + 1u64
+        } else {
+            break
+        }
+    }
+    while pi < pn && pat_segs[pi] == "**" {
+        pi += 1u64
+    }
+    pi == pn && ti == tn
+}
+
+priv fn glob_match(pattern: str, rel_path: str) -> bool {
+    let pat = pattern.trim()
+    if pat.is_empty() {
+        return false
+    }
+    let clean_path = if rel_path.starts_with("./") {
+        rel_path[2..rel_path.len()].clone()
+    } else {
+        rel_path.clone()
+    }
+    if !pat.contains("/") {
+        if pat == "**" {
+            return true
+        }
+        if glob_match_seg(pat, clean_path) {
+            return true
+        }
+        let base = try { std.path.file_name_in(std.path.PathFlavor.Posix, clean_path)? } catch {
+            std.NotFound => clean_path.clone()
+        }
+        return glob_match_seg(pat, base)
+    }
+    let clean_pat = if pat.starts_with("./") {
+        pat[2..pat.len()].clone()
+    } else {
+        pat
+    }
+    let pat_segs = clean_pat.split("/")
+    let text_segs = clean_path.split("/")
+    glob_match_segs(pat_segs, text_segs)
+}
+
+// --- Tool implementations ---
+
 priv fn exec_read_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
-    let rel = args_cur.opt_str("path") catch { _ => .None } ?? ""
-    if rel.is_empty() {
-        return tool_err("read_file requires 'path'")
+    let rel = try { req_str_arg(args_cur, "path", "read_file", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let start_opt = try { opt_u64_arg(args_cur, "start_line", "read_file")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let end_opt = try { opt_u64_arg(args_cur, "end_line", "read_file")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let lo = match start_opt {
+        .Some(v) => {
+            if v == 0u64 {
+                return tool_err("read_file: 'start_line' must be >= 1")
+            }
+            v
+        },
+        .None => 1u64,
+    }
+    match end_opt {
+        .Some(v) => {
+            if v == 0u64 {
+                return tool_err("read_file: 'end_line' must be >= 1")
+            }
+            if lo > v {
+                return tool_err("read_file: start_line (${lo}) exceeds end_line (${v})")
+            }
+        },
+        .None => (),
     }
     let full = try { resolve_confined_path(workspace, rel)? } catch {
         e => { return tool_err(e.message) }
     }
-    let text = try { std.sys.Fs.read_text(full)? } catch {
-        std.sys.IoError { kind, path } => { return tool_err("could not read ${path}: ${kind.message()}") }
-        std.Malformed { .. } => { return tool_err("could not read ${rel}: invalid UTF-8") }
-    }
-    let start_line = (args_cur.opt_u64("start_line") catch { _ => .None }) ?? 1u64
-    let end_line = (args_cur.opt_u64("end_line") catch { _ => .None }) ?? 0u64
-    if start_line <= 1u64 && end_line == 0u64 {
-        return tool_ok(truncate_text(text, TOOL_OUTPUT_MAX_BYTES))
+    let text = try { read_text_or_fail(full)? } catch {
+        e => { return tool_err(e.message) }
     }
     let lines = text.lines()
-    let out = std.bytes.Bytes.new()
     let total = lines.len()
-    let lo = if start_line == 0u64 { 1u64 } else { start_line }
-    let hi = if end_line == 0u64 || end_line > total { total } else { end_line }
+    if total == 0u64 {
+        return tool_ok("[empty file: 0 lines] [EOF]")
+    }
+    if lo > total {
+        return tool_ok("[start_line ${lo} exceeds file length (${total} lines)] [EOF]")
+    }
+    let hi = match end_opt {
+        .Some(v) => if v > total { total } else { v },
+        .None => total,
+    }
+    let budget = TOOL_OUTPUT_MAX_BYTES - READ_FOOTER_RESERVE
+    let out = std.bytes.Bytes.new()
+    let last_emitted: u64 = 0u64
+    let truncated = false
     loop (line_no: u64 = lo) {
-        if line_no > hi || line_no > total { break }
+        if line_no > hi { break }
         let line = lines[line_no - 1u64]
-        out.push_u64(line_no)
-        out.push_str(": ")
+        let prefix = "${line_no}: "
+        let needed = prefix.len() + line.len() + 1u64
+        if out.len() + needed > budget {
+            if last_emitted == 0u64 {
+                let avail = if budget > prefix.len() + 1u64 { budget - prefix.len() - 1u64 } else { 0u64 }
+                let cut = line.floor_char_boundary(avail)
+                out.push_str(prefix)
+                out.push_str(line[0..cut])
+                out.push_str("\n")
+                last_emitted = line_no
+            }
+            truncated = true
+            break
+        }
+        out.push_str(prefix)
         out.push_str(line)
         out.push_str("\n")
+        last_emitted = line_no
         continue(line_no + 1u64)
     }
-    tool_ok(truncate_text(out.to_str() ?? "", TOOL_OUTPUT_MAX_BYTES))
+    if truncated {
+        let next_line = last_emitted + 1u64
+        out.push_str("[lines ${lo}-${last_emitted} of ${total}] [truncated — call read_file with start_line=${next_line} to continue]")
+    } else if last_emitted >= total {
+        out.push_str("[lines ${lo}-${last_emitted} of ${total}] [EOF]")
+    } else {
+        out.push_str("[lines ${lo}-${last_emitted} of ${total}]")
+    }
+    tool_ok(out.to_str() ?? "")
 }
 
 priv fn exec_list_files(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
-    let rel = args_cur.opt_str("path") catch { _ => .None } ?? "."
+    let rel = try { opt_str_arg("list_files", args_cur, "path", ".")? } catch {
+        e => { return tool_err(e.message) }
+    }
     let full = try { resolve_confined_path(workspace, rel)? } catch {
         e => { return tool_err(e.message) }
     }
     let entries = try { std.sys.Fs.list(full)? } catch {
-        e => { return tool_err("could not list ${rel}: ${e.path}") }
+        e => { return tool_err("could not list ${rel}: ${e.kind.message()}") }
     }
     let out = std.bytes.Bytes.new()
     for ent in entries {
@@ -132,25 +531,160 @@ priv fn exec_list_files(workspace: str, args_cur: std.json.Cursor) -> ToolOutcom
     tool_ok(truncate_text(out.to_str() ?? "", TOOL_OUTPUT_MAX_BYTES))
 }
 
-priv fn exec_grep(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Process } {
-    let pattern = args_cur.opt_str("pattern") catch { _ => .None } ?? ""
-    if pattern.is_empty() {
-        return tool_err("grep requires 'pattern'")
+priv fn exec_glob(workspace: str, state_dir: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
+    let pattern = try { req_str_arg(args_cur, "pattern", "glob", false)? } catch {
+        e => { return tool_err(e.message) }
     }
-    let rel = args_cur.opt_str("path") catch { _ => .None } ?? "."
+    let rel = try { opt_str_arg("glob", args_cur, "path", ".")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let canon_ws = try { resolve_confined_path(workspace, ".")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let search_root = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let flavor = std.path.PathFlavor.Posix
+    let excluded = excluded_dir_names(state_dir)
+    let stack: Vec<str> = []
+    stack.push(search_root.clone())
+    let matches: Vec<str> = []
+    let capped = false
+    let is_first = true
+
+    loop {
+        if stack.is_empty() { break }
+        let dir = try { stack.pop()? } catch {
+            std.NotFound => { break }
+        }
+        let entries = match try { std.sys.Fs.list(dir)? } {
+            .Ok(es) => es,
+            .Err(err) => {
+                if is_first {
+                    return tool_err("glob could not list ${rel}: ${err.kind.message()}")
+                }
+                continue
+            },
+        }
+        is_first = false
+        let subdirs: Vec<str> = []
+        for ent in entries {
+            let ent_full = std.path.join_in(flavor, dir, ent.name)
+            match ent.kind {
+                .Dir => {
+                    if !str_in_vec(excluded, ent.name) {
+                        subdirs.push(ent_full)
+                    }
+                },
+                .File => {
+                    let ws_rel = std.path.relative_in(flavor, canon_ws, ent_full)
+                    let sub_rel = std.path.relative_in(flavor, search_root, ent_full)
+                    if glob_match(pattern, ws_rel) || (sub_rel != ws_rel && glob_match(pattern, sub_rel)) {
+                        if matches.len() >= GLOB_MAX_RESULTS {
+                            capped = true
+                            break
+                        }
+                        matches.push(ws_rel)
+                    }
+                },
+                .Symlink => {
+                    // Never recurse into symlinks; only include confined symlinked files.
+                    match try { std.path.resolve(ent_full)? } {
+                        .Ok(resolved_target) => {
+                            if is_confined_posix(canon_ws, resolved_target) {
+                                match try { std.sys.Fs.lstat(resolved_target)? } {
+                                    .Ok(st) => {
+                                        if st.kind is std.sys.FileKind.File {
+                                            let ws_rel = std.path.relative_in(flavor, canon_ws, ent_full)
+                                            let sub_rel = std.path.relative_in(flavor, search_root, ent_full)
+                                            if glob_match(pattern, ws_rel) || (sub_rel != ws_rel && glob_match(pattern, sub_rel)) {
+                                                if matches.len() >= GLOB_MAX_RESULTS {
+                                                    capped = true
+                                                    break
+                                                }
+                                                matches.push(ws_rel)
+                                            }
+                                        }
+                                    },
+                                    .Err(_) => (),
+                                }
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                .Other => (),
+            }
+        }
+        if capped { break }
+        let n_sub = subdirs.len()
+        loop (i: u64 = n_sub) {
+            if i == 0u64 { break }
+            stack.push(subdirs[i - 1u64].clone())
+            continue(i - 1u64)
+        }
+    }
+
+    if matches.is_empty() {
+        return tool_ok("(no matching files)")
+    }
+    let out = std.bytes.Bytes.new()
+    for m in matches {
+        out.push_str(m)
+        out.push_str("\n")
+    }
+    if capped {
+        out.push_str("... [capped at ${GLOB_MAX_RESULTS} matches]")
+    }
+    tool_ok(truncate_text(out.to_str() ?? "", TOOL_OUTPUT_MAX_BYTES))
+}
+
+priv fn exec_grep(workspace: str, state_dir: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
+    let pattern = try { req_str_arg(args_cur, "pattern", "grep", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let rel = try { opt_str_arg("grep", args_cur, "path", ".")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let literal = try { opt_bool_arg(args_cur, "literal", "grep", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let files_only = try { opt_bool_arg(args_cur, "files_with_matches", "grep", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let max_opt = try { opt_u64_arg(args_cur, "max_matches", "grep")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let eff_max = match max_opt {
+        .Some(v) => {
+            if v == 0u64 {
+                return tool_err("grep: 'max_matches' must be >= 1")
+            }
+            if v > GREP_HARD_MAX_MATCHES { GREP_HARD_MAX_MATCHES } else { v }
+        },
+        .None => GREP_DEFAULT_MAX_MATCHES,
+    }
     let full = try { resolve_confined_path(workspace, rel)? } catch {
         e => { return tool_err(e.message) }
     }
     let cmd = std.sys.command("grep")
-    std.sys.arg(mut cmd, "-rnE")
-    std.sys.arg(mut cmd, "--exclude-dir=.git")
-    std.sys.arg(mut cmd, "--exclude-dir=node_modules")
+    let flags = if files_only {
+        if literal { "-rIlF" } else { "-rIlE" }
+    } else {
+        if literal { "-rInF" } else { "-rInE" }
+    }
+    std.sys.arg(mut cmd, flags)
+    std.sys.arg(mut cmd, "-m")
+    std.sys.arg(mut cmd, "${eff_max}")
+    for excl in excluded_dir_names(state_dir) {
+        std.sys.arg(mut cmd, "--exclude-dir=${excl}")
+    }
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, pattern)
     std.sys.arg(mut cmd, full)
     std.sys.timeout(mut cmd, 30000000000u64)
     let out = try { std.sys.Process.run_status(cmd)? } catch {
-        e => { return tool_err("grep failed: ${e.path}") }
+        e => { return tool_err("grep failed: ${e.kind.message()}") }
     }
     if out.timed_out {
         return tool_err("grep timed out")
@@ -162,15 +696,28 @@ priv fn exec_grep(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome need
     if code != 0i32 && code != 1i32 {
         return tool_err("grep exited ${code}: ${out.stderr}")
     }
+    let lines = out.stdout.lines()
+    if lines.len() > eff_max {
+        let b = std.bytes.Bytes.new()
+        loop (i: u64 = 0u64) {
+            if i >= eff_max { break }
+            b.push_str(lines[i])
+            b.push_str("\n")
+            continue(i + 1u64)
+        }
+        b.push_str("... [capped at ${eff_max} matches]")
+        return tool_ok(truncate_text(b.to_str() ?? "", TOOL_OUTPUT_MAX_BYTES))
+    }
     tool_ok(truncate_text(out.stdout, TOOL_OUTPUT_MAX_BYTES))
 }
 
 priv fn exec_write_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
-    let rel = args_cur.opt_str("path") catch { _ => .None } ?? ""
-    if rel.is_empty() {
-        return tool_err("write_file requires 'path'")
+    let rel = try { req_str_arg(args_cur, "path", "write_file", false)? } catch {
+        e => { return tool_err(e.message) }
     }
-    let content = args_cur.opt_str("content") catch { _ => .None } ?? ""
+    let content = try { req_str_arg(args_cur, "content", "write_file", true)? } catch {
+        e => { return tool_err(e.message) }
+    }
     let full = try { resolve_confined_path(workspace, rel)? } catch {
         e => { return tool_err(e.message) }
     }
@@ -178,116 +725,261 @@ priv fn exec_write_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcom
         .Ok(parent) => {
             if !parent.is_empty() && parent != "/" {
                 try { std.sys.Fs.make_dir_all(parent)? } catch {
-                    e => { return tool_err("could not create parent dir: ${e.path}") }
+                    e => { return tool_err("could not create parent dir: ${e.kind.message()}") }
                 }
             }
         },
         .Err(_) => (),
     }
-    try { std.sys.write_text(full, content)? } catch {
-        e => { return tool_err("could not write ${rel}: ${e.path}") }
+    try { std.sys.Fs.write_atomic(full, content)? } catch {
+        e => { return tool_err("could not write ${rel}: ${e.kind.message()}") }
     }
     tool_ok("wrote ${content.len()} bytes to ${rel}")
 }
 
+priv fn apply_single_edit(content: str, op: EditOp, rel: str) -> str fails { SwarmError } {
+    if op.target.is_empty() {
+        fail swarm_err(ERR_TOOL, "edit target cannot be empty")
+    }
+    let hits = std.text.count(content, op.target)
+    if hits == 0u64 {
+        fail swarm_err(ERR_TOOL, "target text not found in ${rel}")
+    }
+    if hits > 1u64 && !op.replace_all {
+        fail swarm_err(
+            ERR_TOOL,
+            "target text matched ${hits} occurrences in ${rel}; provide more surrounding context or set replace_all: true",
+        )
+    }
+    content.replace(op.target, op.replacement)
+}
+
 priv fn exec_edit_file(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
-    let rel = args_cur.opt_str("path") catch { _ => .None } ?? ""
-    let target = args_cur.opt_str("target") catch { _ => .None } ?? ""
-    let replacement = args_cur.opt_str("replacement") catch { _ => .None } ?? ""
-    if rel.is_empty() || target.is_empty() {
-        return tool_err("edit_file requires 'path' and 'target'")
+    let rel = try { req_str_arg(args_cur, "path", "edit_file", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let target = try { req_str_arg(args_cur, "target", "edit_file", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let replacement = try { req_str_arg(args_cur, "replacement", "edit_file", true)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let replace_all = try { opt_bool_arg(args_cur, "replace_all", "edit_file", false)? } catch {
+        e => { return tool_err(e.message) }
     }
     let full = try { resolve_confined_path(workspace, rel)? } catch {
         e => { return tool_err(e.message) }
     }
-    let original = try { std.sys.Fs.read_text(full)? } catch {
-        std.sys.IoError { kind, path } => { return tool_err("could not read ${path}: ${kind.message()}") }
-        std.Malformed { .. } => { return tool_err("could not read ${rel}: invalid UTF-8") }
+    let original = try { read_text_or_fail(full)? } catch {
+        e => { return tool_err(e.message) }
     }
-    if !original.contains(target) {
-        return tool_err("target text not found in ${rel}")
+    let updated = try { apply_single_edit(original, EditOp { target, replacement, replace_all }, rel)? } catch {
+        e => { return tool_err(e.message) }
     }
-    let updated = original.replace(target, replacement)
-    try { std.sys.write_text(full, updated)? } catch {
-        e => { return tool_err("could not write ${rel}: ${e.path}") }
+    try { std.sys.Fs.write_atomic(full, updated)? } catch {
+        e => { return tool_err("could not write ${rel}: ${e.kind.message()}") }
     }
     tool_ok("edited ${rel}")
 }
 
-priv fn exec_run_bash(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Process } {
-    let command_str = args_cur.opt_str("command") catch { _ => .None } ?? ""
-    if command_str.is_empty() {
-        return tool_err("run_bash requires 'command'")
+priv fn exec_multi_edit(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs } {
+    let rel = try { req_str_arg(args_cur, "path", "multi_edit", false)? } catch {
+        e => { return tool_err(e.message) }
     }
-    let timeout_sec = (args_cur.opt_u64("timeout_sec") catch { _ => .None }) ?? 60u64
-    let eff_timeout = if timeout_sec == 0u64 { 60u64 } else if timeout_sec > 300u64 { 300u64 } else { timeout_sec }
+    let edits_field = try { args_cur.get_field("edits")? } catch {
+        std.json.Bad { at, expected, .. } => {
+            return tool_err("multi_edit: invalid JSON reading 'edits' at byte ${at} (expected ${expected})")
+        }
+    }
+    let edits_cur = match edits_field {
+        .Some(ec) => ec,
+        .None => { return tool_err("multi_edit requires 'edits'") },
+    }
+    let edits_kind = try { edits_cur.kind()? } catch {
+        std.json.Bad { at, expected, .. } => {
+            return tool_err("multi_edit: invalid 'edits' at byte ${at} (expected ${expected})")
+        }
+    }
+    if !(edits_kind is std.json.Kind.Array) {
+        return tool_err("multi_edit: 'edits' must be an array")
+    }
+    let ops: Vec<EditOp> = []
+    let idx: u64 = 0u64
+    loop {
+        let elem_opt = try { edits_cur.next_elem()? } catch {
+            std.json.Bad { at, expected, .. } => {
+                return tool_err("multi_edit: invalid element in 'edits' at byte ${at} (expected ${expected})")
+            }
+        }
+        let elem = match elem_opt {
+            .Some(el) => el,
+            .None => { break },
+        }
+        let ek = try { elem.kind()? } catch {
+            std.json.Bad { at, expected, .. } => {
+                return tool_err("multi_edit: invalid edit #${idx + 1u64} at byte ${at} (expected ${expected})")
+            }
+        }
+        if !(ek is std.json.Kind.Object) {
+            return tool_err("multi_edit: edit #${idx + 1u64} must be a JSON object")
+        }
+        let label = "multi_edit edit #${idx + 1u64}"
+        let target = try { req_str_arg(elem, "target", label, false)? } catch {
+            e => { return tool_err(e.message) }
+        }
+        let replacement = try { req_str_arg(elem, "replacement", label, true)? } catch {
+            e => { return tool_err(e.message) }
+        }
+        let replace_all = try { opt_bool_arg(elem, "replace_all", label, false)? } catch {
+            e => { return tool_err(e.message) }
+        }
+        ops.push(EditOp { target, replacement, replace_all })
+        idx += 1u64
+    }
+    if ops.is_empty() {
+        return tool_err("multi_edit requires at least one edit in 'edits'")
+    }
+    let full = try { resolve_confined_path(workspace, rel)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let current = try { read_text_or_fail(full)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let n_ops = ops.len()
+    loop (i: u64 = 0u64) {
+        if i >= n_ops { break }
+        current = try { apply_single_edit(current, ops[i], rel)? } catch {
+            e => { return tool_err("multi_edit failed at edit #${i + 1u64}: ${e.message}") }
+        }
+        continue(i + 1u64)
+    }
+    try { std.sys.Fs.write_atomic(full, current)? } catch {
+        e => { return tool_err("could not write ${rel}: ${e.kind.message()}") }
+    }
+    tool_ok("applied ${n_ops} edits to ${rel}")
+}
+
+priv fn exec_run_bash(workspace: str, args_cur: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
+    let command_str = try { req_str_arg(args_cur, "command", "run_bash", false)? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let timeout_opt = try { opt_u64_arg(args_cur, "timeout_sec", "run_bash")? } catch {
+        e => { return tool_err(e.message) }
+    }
+    let eff_timeout = match timeout_opt {
+        .Some(v) => if v == 0u64 { 60u64 } else if v > 300u64 { 300u64 } else { v },
+        .None => 60u64,
+    }
+    let canon_ws = try { resolve_confined_path(workspace, ".")? } catch {
+        e => { return tool_err(e.message) }
+    }
     let cmd = std.sys.command("bash")
     std.sys.arg(mut cmd, "-lc")
     std.sys.arg(mut cmd, command_str)
-    std.sys.in_dir(mut cmd, workspace)
+    std.sys.in_dir(mut cmd, canon_ws)
     std.sys.timeout(mut cmd, eff_timeout * 1000000000u64)
     let out = try { std.sys.Process.run_status(cmd)? } catch {
-        e => { return tool_err("bash execution failed: ${e.path}") }
+        e => { return tool_err("bash execution failed: ${e.kind.message()}") }
     }
     let code = exit_code_of(out.status)
+    let avail = TOOL_OUTPUT_MAX_BYTES - BASH_HEADER_RESERVE
+    let has_out = !out.stdout.is_empty()
+    let has_err = !out.stderr.is_empty()
+    let out_budget = if has_out && has_err {
+        if out.stderr.len() < avail / 2u64 {
+            avail - out.stderr.len()
+        } else {
+            avail / 2u64
+        }
+    } else {
+        avail
+    }
+    let err_budget = if has_out && has_err {
+        if out.stdout.len() < avail / 2u64 {
+            avail - out.stdout.len()
+        } else {
+            avail - avail / 2u64
+        }
+    } else {
+        avail
+    }
     let combined = "exit_code: $code"
     if out.timed_out {
         combined.push(" (timed out after ${eff_timeout}s)")
     }
-    if !out.stdout.is_empty() {
+    if has_out {
+        let trimmed_out = truncate_head_tail(out.stdout, out_budget)
         combined.push("\nstdout:\n")
-        combined.push(out.stdout)
+        combined.push(trimmed_out)
     }
-    if !out.stderr.is_empty() {
+    if has_err {
+        let trimmed_err = truncate_head_tail(out.stderr, err_budget)
         combined.push("\nstderr:\n")
-        combined.push(out.stderr)
+        combined.push(trimmed_err)
     }
     ToolOutcome {
-        output: truncate_text(combined, TOOL_OUTPUT_MAX_BYTES),
+        output: combined,
         is_error: out.timed_out || code != 0i32,
         finished: false,
         finish_summary: "",
     }
 }
 
+pub fn execute_tool_req(req: ToolExecRequest) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
+    let read_only = req.mode != "worktree"
+    if read_only && !is_read_only_tool(req.tool_name) && is_write_tool(req.tool_name) {
+        return tool_err("${req.tool_name} is disabled in read-only mode")
+    }
+    let raw_args = if req.args_json.trim().is_empty() { "{}" } else { req.args_json }
+    let args_cur = std.json.Cursor.new(raw_args)
+    let root_kind = try { args_cur.kind()? } catch {
+        std.json.Bad { at, expected, .. } => {
+            return tool_err("invalid JSON arguments at byte ${at} (expected ${expected})")
+        }
+    }
+    if !(root_kind is std.json.Kind.Object) {
+        return tool_err("tool arguments must be a JSON object")
+    }
+    let validate_cur = std.json.Cursor.new(raw_args)
+    try { validate_cur.skip_value()? } catch {
+        std.json.Bad { at, expected, .. } => {
+            return tool_err("invalid JSON arguments at byte ${at} (expected ${expected})")
+        }
+    }
+    if std.json.skip_ws(raw_args, validate_cur.offset()) < raw_args.len() {
+        return tool_err("invalid JSON arguments: unexpected trailing data")
+    }
+
+    match req.tool_name {
+        "read_file" => exec_read_file(req.workspace, args_cur),
+        "list_files" => exec_list_files(req.workspace, args_cur),
+        "glob" => exec_glob(req.workspace, req.state_dir, args_cur),
+        "grep" => exec_grep(req.workspace, req.state_dir, args_cur),
+        "write_file" => exec_write_file(req.workspace, args_cur),
+        "edit_file" => exec_edit_file(req.workspace, args_cur),
+        "multi_edit" => exec_multi_edit(req.workspace, args_cur),
+        "run_bash" => exec_run_bash(req.workspace, args_cur),
+        "finish" => {
+            let summary = try { opt_str_arg("finish", args_cur, "summary", "")? } catch {
+                e => { return tool_err(e.message) }
+            }
+            tool_finish(summary)
+        },
+        _ => tool_err("unknown tool: ${req.tool_name}"),
+    }
+}
+
+/// Compatibility wrapper forwarding to `execute_tool_req` until Wave 2 updates `worker.blood`.
 pub fn execute_tool(
     mode: str,
     workspace: str,
     tool_name: str,
     args_json: str,
 ) -> ToolOutcome needs { std.sys.Fs, std.sys.Process } {
-    let read_only = mode != "worktree"
-    let raw_args = if args_json.trim().is_empty() { "{}" } else { args_json }
-    let args_cur = std.json.Cursor.new(raw_args)
-    match tool_name {
-        "read_file" => exec_read_file(workspace, args_cur),
-        "list_files" => exec_list_files(workspace, args_cur),
-        "grep" => exec_grep(workspace, args_cur),
-        "write_file" => {
-            if read_only {
-                tool_err("write_file is disabled in read-only mode")
-            } else {
-                exec_write_file(workspace, args_cur)
-            }
-        },
-        "edit_file" => {
-            if read_only {
-                tool_err("edit_file is disabled in read-only mode")
-            } else {
-                exec_edit_file(workspace, args_cur)
-            }
-        },
-        "run_bash" => {
-            if read_only {
-                tool_err("run_bash is disabled in read-only mode")
-            } else {
-                exec_run_bash(workspace, args_cur)
-            }
-        },
-        "finish" => {
-            let summary = args_cur.opt_str("summary") catch { _ => .None } ?? ""
-            tool_finish(summary)
-        },
-        _ => tool_err("unknown tool: ${tool_name}"),
-    }
+    execute_tool_req(ToolExecRequest {
+        mode: mode.clone(),
+        workspace: workspace.clone(),
+        tool_name: tool_name.clone(),
+        args_json: args_json.clone(),
+    })
 }
