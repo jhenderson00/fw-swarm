@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            blood_host: linux-x86_64
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            blood_host: linux-arm64
+          - target: macos-arm64
+            os: macos-14
+            blood_host: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          ver="${tag#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ver=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=0.0.28
+          archive="blood-${ver}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          else
+            (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && shasum -a 256 -c archive.sha256)
+          fi
+          mkdir -p "$HOME/.local/blood" "$HOME/.local/bin"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          ln -sf "$HOME/.local/blood/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, lint, and build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+          blood lint
+          mkdir -p dist out
+          BLOOD_CPU=generic blood build --release -o dist/fw-swarm
+          chmod +x dist/fw-swarm
+          ./dist/fw-swarm --version
+          ./dist/fw-swarm --help >/dev/null
+          ver="${{ steps.meta.outputs.ver }}"
+          target="${{ matrix.target }}"
+          tar -czf "out/fw-swarm-${ver}-${target}.tar.gz" -C dist fw-swarm
+          cp "out/fw-swarm-${ver}-${target}.tar.gz" "out/fw-swarm-${target}.tar.gz"
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-swarm-${{ matrix.target }}
+          path: out/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare checksums and installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp install.sh release-assets/install.sh
+          chmod +x release-assets/install.sh
+          (cd release-assets && sha256sum *.tar.gz > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+          else
+            gh release create "$tag" release-assets/* --title "fw-swarm ${tag}" --generate-notes
+          fi

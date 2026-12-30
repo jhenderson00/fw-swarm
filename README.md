@@ -42,13 +42,27 @@ Supported speed tiers: `standard`, `fast`, `ultrafast`, `flex`, `spot`, `flex-sp
 | Cost-optimized batch runs | `@spot` / `@flex-spot` + `--fallback-standard` | Gracefully fails over from HTTP `403` when spot entitlement is unavailable. |
 | Mid-session escalation | `fw-swarm steer --model kimi-k3p1-pro --speed ultrafast` | Escalates only stuck workers without restarting or losing conversation state. |
 
+## Quick Install (Prebuilt Binary)
+
+Install the latest SHA256-verified release binary into `~/.local/bin/fw-swarm` (~1s, no Blood or Clang required; falls back to source build if no prebuilt archive exists for your platform):
+
+```bash
+curl -fsSL https://github.com/jhenderson00/fw-swarm/releases/latest/download/install.sh | bash
+```
+
+Optional overrides: `FW_SWARM_VERSION=v0.2.0` (pin a release) and `FW_SWARM_INSTALL_DIR=/path/to/bin`.
+
 ## Antigravity Remote Agent Setup
 
 1. Confirm your **Network Secret** in **Settings > Environments > Network secrets**:
    - **Host:** `api.fireworks.ai`
    - **Auth:** Bearer token (`FIREWORKS_API_KEY`)
-2. **Same repo:** Attach this repo containing `.agents/environment.json` and `.agents/skills/fireworks-swarm/SKILL.md` to a **Remote** project — `.agents/environment.json` builds `fw-swarm` automatically and rebuilds whenever any top-level `.blood` file is newer than `$HOME/.local/bin/fw-swarm`.
-3. **Cross-project usage:** Install/sync `.agents/skills/fireworks-swarm/` as a global Antigravity skill (**Plugins > Skills > + Add Skill** or `save_skill`), attach the private `jhenderson00/fw-swarm` repo when a project VM needs to bootstrap `fw-swarm`, and set `FW_SWARM_STATE_DIR=/tmp/fw-swarm` (or rely on `$XDG_STATE_HOME/fw-swarm`) when targeting external repos that do not gitignore `.fw-swarm/`.
+2. **Cross-project usage (no need to attach this repo):** Save `.agents/skills/fireworks-swarm/` as a global Antigravity skill (**Plugins > Skills > + Add Skill** or `save_skill`), and either let the skill install `fw-swarm` on demand or add this one-liner to your reusable Environment setup:
+   ```bash
+   command -v fw-swarm >/dev/null 2>&1 || curl -fsSL https://github.com/jhenderson00/fw-swarm/releases/latest/download/install.sh | bash
+   ```
+   Set `FW_SWARM_STATE_DIR=/tmp/fw-swarm` (or rely on `$XDG_STATE_HOME/fw-swarm`) when targeting external repos that do not gitignore `.fw-swarm/`.
+3. **Developing `fw-swarm` itself:** Attach this repo — `.agents/environment.json` builds `fw-swarm` automatically and rebuilds whenever any top-level `.blood` file is newer than `$HOME/.local/bin/fw-swarm`.
 4. Inside the Remote session, verify proxy injection/auth and browse available models:
    ```bash
    fw-swarm --version

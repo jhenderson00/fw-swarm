@@ -45,10 +45,13 @@ Every model and speed/router tier exposed by Fireworks `/models` works (`standar
    ```bash
    fw-swarm --version   # check PATH or $HOME/.local/bin/fw-swarm
    ```
-   If `fw-swarm` is missing in another project's VM:
-   - If `/home/antigravity/jhenderson00/fw-swarm` already exists locally, build directly from it (installing Blood `v0.0.28` first if needed using its `.agents/environment.json`).
-   - Otherwise try `gh repo clone jhenderson00/fw-swarm /tmp/fw-swarm-src -- --depth 1` and run the `install` command from `/tmp/fw-swarm-src/.agents/environment.json` (`BLOOD_CPU=generic "$HOME/.local/bin/blood" build --release -o "$HOME/.local/bin/fw-swarm"`).
-   - Because `jhenderson00/fw-swarm` is a **private** repository, if `gh repo clone` is blocked by project-scoped GitHub permissions, ask the user to attach `jhenderson00/fw-swarm` to the project's resources (which also auto-runs `.agents/environment.json`).
+   If `fw-swarm` is missing in another project's VM, install the prebuilt SHA256-verified release binary (~1s, no Blood/Clang needed):
+   ```bash
+   curl -fsSL https://github.com/jhenderson00/fw-swarm/releases/latest/download/install.sh | bash
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
+   - Supports `FW_SWARM_VERSION=v0.2.0` and `FW_SWARM_INSTALL_DIR=...`.
+   - If outbound GitHub downloads are blocked by an environment's host allowlist, allow `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`, or preinstall using that command in the Environment setup script.
 2. **Verify proxy/auth reachability (3 parallel probes):**
    ```bash
    fw-swarm check-proxy
