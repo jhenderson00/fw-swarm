@@ -4,7 +4,7 @@ pub layer ScriptedWorkerApi(move step_counter: std.sync.Shared<std.sync.Mutex<u6
     fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
         HttpResponse {
             status: 200u16,
-            body: "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\"}]}",
+            body: "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\"},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast\"},{\"id\":\"accounts/fireworks/models/kimi-k2p5\"}]}",
             error: "",
         }
     }
@@ -15,17 +15,50 @@ pub layer ScriptedWorkerApi(move step_counter: std.sync.Shared<std.sync.Mutex<u6
             s
         }
         let body = if step == 1u64 {
-            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}"
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}"
         } else if step == 2u64 {
-            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"world\\\",\\\"replacement\\\":\\\"blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":30,\"total_tokens\":180}}"
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"world\\\",\\\"replacement\\\":\\\"blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":30,\"total_tokens\":180}}"
         } else if step == 3u64 {
-            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"updated hello.txt to blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":15,\"total_tokens\":195}}"
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"updated hello.txt to blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":15,\"total_tokens\":195}}"
         } else if step == 4u64 {
-            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"blood\\\",\\\"replacement\\\":\\\"blood-v0.0.28\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":210,\"completion_tokens\":25,\"total_tokens\":235}}"
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"blood\\\",\\\"replacement\\\":\\\"blood-v0.0.28\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":210,\"completion_tokens\":25,\"total_tokens\":235}}"
         } else {
-            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"updated hello.txt to blood-v0.0.28\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":240,\"completion_tokens\":10,\"total_tokens\":250}}"
+            "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"updated hello.txt to blood-v0.0.28\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":240,\"completion_tokens\":10,\"total_tokens\":250}}"
         }
         HttpResponse { status: 200u16, body: body.trim(), error: "" }
+    }
+}
+
+priv struct RecordedMockState {
+    pub step: u64
+    pub models_body: str
+    pub responses: Vec<HttpResponse>
+    pub captured_bodies: Vec<str>
+}
+
+priv layer RecordingMockApi(move state: std.sync.Shared<std.sync.Mutex<RecordedMockState>>): FireworksApi {
+    fn list_models(_base_url: str, _timeout_sec: u64) -> HttpResponse {
+        let body = std.sync.Shared.with_mutex(state) { st =>
+            st.models_body.clone()
+        }
+        HttpResponse { status: 200u16, body, error: "" }
+    }
+
+    fn chat_completions(_base_url: str, body_json: str, _timeout_sec: u64) -> HttpResponse {
+        std.sync.Shared.with_mutex(state) { st =>
+            st.captured_bodies.push(body_json.clone())
+            let idx = st.step
+            st.step += 1u64
+            if idx < st.responses.len() {
+                st.responses[idx].clone()
+            } else {
+                HttpResponse {
+                    status: 200u16,
+                    body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"default done\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                    error: "",
+                }
+            }
+        }
     }
 }
 
@@ -76,7 +109,7 @@ test "worker run, steer, diff, and cleanup work end-to-end with mocked Fireworks
             "accounts/fireworks/models/deepseek-v4p1-flash-1214",
             6u64,
             30u64,
-            state.clone(),
+            state,
         )
         assert res.status == "done"
         assert res.turns == 3u64
@@ -87,14 +120,14 @@ test "worker run, steer, diff, and cleanup work end-to-end with mocked Fireworks
         assert res.summary.contains("blood")
 
         // Steer the persisted worker for a second edit pass.
-        let steered = steer_worker("run1", "editor", "Now change blood to blood-v0.0.28", 6u64, 30u64, state.clone(), "")?
+        let steered = steer_worker("run1", "editor", "Now change blood to blood-v0.0.28", 6u64, 30u64, state, "")?
         assert steered.status == "done"
         assert steered.turns == 5u64
         assert steered.usage.total_tokens == 980u64
         assert steered.summary.contains("blood-v0.0.28")
 
         // Check diff report sees the change in the isolated worktree.
-        let diff = load_diff(state.clone(), "run1", "editor")?
+        let diff = load_diff(state, "run1", "editor")?
         assert diff.patch.contains("-hello world")
         assert diff.patch.contains("+hello blood-v0.0.28")
 
@@ -103,9 +136,754 @@ test "worker run, steer, diff, and cleanup work end-to-end with mocked Fireworks
         assert orig == "hello world\n"
 
         // Cleanup removes the worktree cleanly.
-        let cleaned = cleanup_run(state.clone(), "run1", "")?
+        let cleaned = cleanup_run(state, "run1", "")?
         assert cleaned.errors.is_empty()
         assert cleaned.removed.len() == 1u64
         assert cleaned.removed[0] == "editor"
     }
 }
+
+test "parse_chat_response handles finish_reason, reasoning_content stripping, empty tc.id, and malformed responses" {
+    // 1. reasoning_content stripped, null content preserved, empty tc.id synthesized consistently
+    let with_reasoning = "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"HUGE_SECRET_CHAIN_OF_THOUGHT_THAT_MUST_BE_STRIPPED\",\"tool_calls\":[{\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}},{\"id\":\"explicit_id\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.blood\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":25,\"total_tokens\":75}}"
+    let parsed = parse_chat_response(with_reasoning)?
+    assert parsed.finish_reason == "tool_calls"
+    assert parsed.tool_calls.len() == 2u64
+    assert !parsed.tool_calls[0].id.is_empty()
+    assert parsed.tool_calls[1].id == "explicit_id"
+    assert !parsed.message_raw.contains("reasoning_content")
+    assert !parsed.message_raw.contains("HUGE_SECRET_CHAIN_OF_THOUGHT")
+    assert parsed.message_raw.contains("\"content\":null")
+    assert parsed.message_raw.contains(parsed.tool_calls[0].id)
+    assert parsed.message_raw.contains("\"explicit_id\"")
+    // Reconstructed message must be valid JSON
+    let _v = std.json.Value.parse(parsed.message_raw)?
+
+    // 2. finish_reason: "length" parsed cleanly
+    let trunc_resp = "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"partial...\"}}]}"
+    let p_len = parse_chat_response(trunc_resp)?
+    assert p_len.finish_reason == "length"
+    assert p_len.content == "partial..."
+
+    // 3. Missing choices fails with ERR_BAD_JSON
+    let no_choices = try { parse_chat_response("{\"model\":\"m1\"}")? }
+    assert no_choices.is_err()
+
+    // 4. Error envelope without choices fails with ERR_HTTP
+    let api_err = try { parse_chat_response("{\"error\":{\"message\":\"rate limited\"}}")? }
+    match api_err {
+        .Err(e) => {
+            assert e.code == ERR_HTTP
+            assert e.message.contains("rate limited")
+        },
+        .Ok(_) => { assert false },
+    }
+
+    // 5. Empty choices fails with ERR_BAD_JSON
+    let empty_choices = try { parse_chat_response("{\"choices\":[]}")? }
+    assert empty_choices.is_err()
+
+    // 6. Empty tool name is rejected instead of silently dropped
+    let empty_name = try {
+        parse_chat_response("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"   \",\"arguments\":\"{}\"}}]}}]}")?
+    }
+    match empty_name {
+        .Err(e) => {
+            assert e.code == ERR_BAD_JSON
+            assert e.message.contains("empty function.name")
+        },
+        .Ok(_) => { assert false },
+    }
+
+    // 7. Malformed tool call missing function object is rejected
+    let missing_fn = try {
+        parse_chat_response("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\"}]}}]}")?
+    }
+    assert missing_fn.is_err()
+}
+
+test "build_chat_request_opts emits max_tokens and optional temperature validly" {
+    let msgs: Vec<str> = [make_role_message("user", "hi")]
+    let tools = tool_schemas_json("read-only")
+
+    let req_default = build_chat_request_opts("m1", msgs, tools, 0u64, -1.0f64)
+    let _v1 = std.json.Value.parse(req_default)?
+    assert req_default.contains("\"max_tokens\":8192")
+    assert !req_default.contains("\"temperature\"")
+
+    let req_custom = build_chat_request_opts("m1", msgs, tools, 2048u64, 0.25f64)
+    let _v2 = std.json.Value.parse(req_custom)?
+    assert req_custom.contains("\"max_tokens\":2048")
+    assert req_custom.contains("\"temperature\":0.25")
+}
+
+test "models_match router-to-base, reasoning_content stripped across turns, and mid-batch finish skipping" {
+    let mock_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            // Turn 1: router requested, base short name returned; includes reasoning_content + mid-batch finish followed by write_file!
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"DO_NOT_PERSIST_REASONING\",\"tool_calls\":[{\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10,\"total_tokens\":50}}",
+                error: "",
+            },
+            // Turn 2: short model returned (no prefix); calls finish THEN write_file in same batch
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_fin\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"done early\\\"}\"}},{\"id\":\"tc_after\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"should_not_exist.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":15,\"total_tokens\":75}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let mock_layer = mock_state.share()
+    defer std.sync.Shared.release_mutex(move mock_state)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move mock_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-router-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_temp_repo(repo)?
+
+        let task = TaskSpec {
+            name: "r1",
+            brief: "Inspect hello.txt",
+            repo: repo.clone(),
+            mode: "worktree",
+            model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        }
+        let opts = WorkerRunOpts {
+            run_id: "router-run",
+            base_url: DEFAULT_BASE_URL,
+            default_model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            state_dir: state.clone(),
+        }
+        let res = run_worker_opts(task, opts)
+        assert res.status == "done"
+        assert !res.model_mismatch
+        assert res.summary == "done early"
+        assert res.turns == 2u64
+
+        // write_file after finish must NOT have executed!
+        let skipped_path = std.path.join_in(std.path.PathFlavor.Posix, res.workspace, "should_not_exist.txt")
+        assert !(std.sys.Fs.exists(skipped_path)?)
+
+        // Turn 2 request must NOT contain stripped reasoning_content and must have aligned call_id
+        let turn2_body = std.sync.Shared.with_mutex(mock_state) { st =>
+            assert st.captured_bodies.len() == 2u64
+            st.captured_bodies[1].clone()
+        }
+        assert !turn2_body.contains("DO_NOT_PERSIST_REASONING")
+        assert !turn2_body.contains("reasoning_content")
+        assert turn2_body.contains("\"call_1_1_read_file\"")
+
+        // Persisted messages.json must contain skipped tool message for tc_after and zero reasoning_content
+        let wdir = worker_dir(state, "router-run", "r1")
+        let msgs_raw = std.sys.Fs.read_text(std.path.join_in(std.path.PathFlavor.Posix, wdir, "messages.json"))?
+        assert !msgs_raw.contains("DO_NOT_PERSIST_REASONING")
+        assert msgs_raw.contains("\"tc_after\"")
+        assert msgs_raw.contains("skipped (finish already called)")
+
+        let _w = remove_worktree_opts(repo, res.workspace, res.branch, false)?
+    }
+}
+
+test "parallel read-only tool batch and stderr NDJSON progress events" {
+    let mock_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            // Turn 1: two read-only tools in one batch (read_file + glob) -> parallel execution
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"ro1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\"}},{\"id\":\"ro2\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":15,\"total_tokens\":45}}",
+                error: "",
+            },
+            // Turn 2: finish
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"ro3\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"read alpha and globbed\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let mock_layer = mock_state.share()
+    defer std.sync.Shared.release_mutex(move mock_state)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move mock_layer) } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.r#test.TempDir.with_prefix("fw-swarm-par-ro-")?
+            defer dir.close_quiet()
+            let ws = dir.join("ws")?
+            let state = dir.join("state")?
+            std.sys.Fs.make_dir_all(ws)?
+            std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, ws, "alpha.txt"), "alpha content\n")?
+            std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, ws, "beta.txt"), "beta content\n")?
+
+            let task = TaskSpec {
+                name: "par-ro",
+                brief: "Read alpha.txt and glob *.txt",
+                repo: ws.clone(),
+                mode: "read-only",
+                model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            }
+            let opts = WorkerRunOpts {
+                run_id: "par-run",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                state_dir: state.clone(),
+                json_events: true,
+            }
+            let res = run_worker_opts(task, opts)
+            assert res.status == "done"
+            assert res.turns == 2u64
+
+            // Verify both parallel tool outputs landed in order in turn 2 request
+            let turn2_body = std.sync.Shared.with_mutex(mock_state) { st =>
+                st.captured_bodies[1].clone()
+            }
+            assert turn2_body.contains("\"ro1\"")
+            assert turn2_body.contains("alpha content")
+            assert turn2_body.contains("\"ro2\"")
+            assert turn2_body.contains("beta.txt")
+
+            // Verify stdout is completely untouched and stderr has valid NDJSON events
+            let out_text = std.sys.Stdio.Capture.stdout_text()?
+            assert out_text.is_empty()
+            let err_text = std.sys.Stdio.Capture.stderr_text()?
+            let lines = err_text.lines()
+            assert lines.len() >= 4u64
+            for line in lines {
+                if !line.trim().is_empty() {
+                    let _parsed_ev = std.json.Value.parse(line)?
+                }
+            }
+            assert err_text.contains("\"worker_start\"")
+            assert err_text.contains("\"worker_done\"")
+        }
+    }
+}
+
+test "compact_messages_if_needed compacts older tool outputs above 128 KB while preserving head and tail" {
+    let huge = std.bytes.Bytes.with_capacity(140000u64)
+    huge.push_str("HEAD_SENTINEL\n")
+    loop (i: u64 = 0u64) {
+        if i >= 2200u64 { break }
+        huge.push_str("0123456789012345678901234567890123456789012345678901234567890123\n")
+        continue(i + 1u64)
+    }
+    huge.push_str("TAIL_SENTINEL\n")
+    let huge_str = huge.to_str() ?? ""
+
+    let msgs: Vec<str> = [
+        make_role_message("system", "sys prompt"),
+        make_role_message("user", "initial brief"),
+        make_role_message("assistant", "turn 1"),
+        make_tool_message("old_call", huge_str),
+        make_role_message("assistant", "turn 2"),
+        make_tool_message("recent_1", "recent output 1"),
+        make_role_message("assistant", "turn 3"),
+        make_tool_message("recent_2", "recent output 2"),
+        make_role_message("assistant", "turn 4"),
+        make_tool_message("recent_3", "recent output 3"),
+    ]
+    let (compacted, before_b, after_b) = compact_messages_if_needed(mut msgs, CONTEXT_COMPACT_THRESHOLD_BYTES)
+    assert compacted
+    assert before_b > CONTEXT_COMPACT_THRESHOLD_BYTES
+    assert after_b < 8192u64
+    assert msgs[0].contains("sys prompt")
+    assert msgs[1].contains("initial brief")
+    assert msgs[3].contains("[compacted earlier tool output]")
+    assert msgs[3].contains("HEAD_SENTINEL")
+    assert msgs[3].contains("TAIL_SENTINEL")
+    assert msgs[9].contains("recent output 3")
+}
+
+test "finish_reason length, max_turns, max_tokens_budget, and 404 model failover" {
+    // 1. finish_reason == "length" returns error (never done)
+    let len_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"cut off mid sentence\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8192,\"total_tokens\":8202}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let len_layer = len_state.share()
+    defer std.sync.Shared.release_mutex(move len_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move len_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-len-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec { name: "len", brief: "go", repo: dir.path(), mode: "read-only", model: "m1" },
+            WorkerRunOpts { run_id: "r-len", base_url: DEFAULT_BASE_URL, default_model: "m1", state_dir: dir.join("state")? },
+        )
+        assert res.status == "error"
+        assert res.finish_reason == "length"
+        assert res.error.contains("truncated")
+    }
+
+    // 2. max_turns error
+    let mt_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let mt_layer = mt_state.share()
+    defer std.sync.Shared.release_mutex(move mt_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move mt_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-mt-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec { name: "mt", brief: "go", repo: dir.path(), mode: "read-only", model: "m1", max_turns: 1u64 },
+            WorkerRunOpts { run_id: "r-mt", base_url: DEFAULT_BASE_URL, default_model: "m1", state_dir: dir.join("state")? },
+        )
+        assert res.status == "error"
+        assert res.turns == 1u64
+        assert res.error.contains("max_turns")
+    }
+
+    // 3. max_tokens_budget returns ERR_BUDGET and saves state cleanly
+    let bud_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":250,\"total_tokens\":550}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let bud_layer = bud_state.share()
+    defer std.sync.Shared.release_mutex(move bud_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move bud_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-bud-")?
+        defer dir.close_quiet()
+        let st_dir = dir.join("state")?
+        let res = run_worker_opts(
+            TaskSpec { name: "bud", brief: "go", repo: dir.path(), mode: "read-only", model: "m1" },
+            WorkerRunOpts {
+                run_id: "r-bud",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "m1",
+                state_dir: st_dir.clone(),
+                max_tokens_budget: 500u64,
+            },
+        )
+        assert res.status == "error"
+        assert res.error.contains(ERR_BUDGET)
+        let saved = std.sys.Fs.exists(std.path.join_in(std.path.PathFlavor.Posix, worker_dir(st_dir, "r-bud", "bud"), "result.json"))?
+        assert saved
+    }
+
+    // 4. Failover down fallback_models on HTTP 404 updates active model & provenance
+    let fo_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse { status: 404u16, body: "{\"error\":{\"message\":\"model_not_found\"}}", error: "" },
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"recovered\"}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":30}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let fo_layer = fo_state.share()
+    defer std.sync.Shared.release_mutex(move fo_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move fo_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-fo-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec { name: "fo", brief: "go", repo: dir.path(), mode: "read-only", model: "accounts/fireworks/models/missing-model" },
+            WorkerRunOpts {
+                run_id: "r-fo",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "accounts/fireworks/models/missing-model",
+                fallback_models: ["accounts/fireworks/models/deepseek-v4p1-flash-1214"],
+                state_dir: dir.join("state")?,
+            },
+        )
+        assert res.status == "done"
+        assert res.requested_model == "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        assert !res.model_mismatch
+        assert res.summary == "recovered"
+        assert !res.warnings.is_empty()
+    }
+}
+
+test "untracked files appear in list_untracked_files, git_diff_stat, and git_diff_patch" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-untracked-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_temp_repo(repo)?
+
+        // Modify tracked file AND create a new untracked file in a subdirectory
+        std.sys.write_text(std.path.join_in(flavor, repo, "hello.txt"), "hello untracked test\n")?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, repo, "notes"))?
+        std.sys.write_text(std.path.join_in(flavor, repo, "notes/new_file.txt"), "brand new line\n")?
+
+        let untracked = list_untracked_files(repo)
+        assert untracked.len() == 1u64
+        assert untracked[0] == "notes/new_file.txt"
+
+        let (stat, stat_warns) = git_diff_stat_checked(repo)
+        assert stat_warns.is_empty()
+        assert stat.contains("hello.txt")
+        assert stat.contains("notes/new_file.txt")
+
+        let (patch, patch_warns) = git_diff_patch_checked(repo)
+        assert patch_warns.is_empty()
+        assert patch.contains("+hello untracked test")
+        assert patch.contains("notes/new_file.txt")
+        assert patch.contains("+brand new line")
+    }
+}
+
+test "create_worktree_req honors base_ref, refuses active branch, and remove_worktree_opts honors keep_branch" {
+    provide { std.sys.Host } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-wt-req-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_temp_repo(repo)?
+
+        // Tag initial commit as v1, then advance HEAD with a second commit
+        let t_out = run_git(repo, ["tag", "v1"])?
+        assert exit_ok(t_out.status)
+        std.sys.write_text(std.path.join_in(flavor, repo, "hello.txt"), "second commit\n")?
+        let _a = run_git(repo, ["add", "hello.txt"])?
+        let _c = run_git(repo, ["commit", "-m", "second"])?
+
+        // Create worktree from base_ref "v1"
+        let (wt_path, branch) = create_worktree_req(WorktreeRequest {
+            repo: repo.clone(),
+            run_id: "wt-run",
+            worker_name: "w1",
+            state_dir: state.clone(),
+            base_ref: "v1",
+        })?
+        let wt_content = std.sys.Fs.read_text(std.path.join_in(flavor, wt_path, "hello.txt"))?
+        assert wt_content == "hello world\n"
+
+        // Attempting to create the same branch while checked out must fail with ERR_GIT
+        let dup = try {
+            create_worktree_req(WorktreeRequest {
+                repo: repo.clone(),
+                run_id: "wt-run",
+                worker_name: "w1",
+                state_dir: state.clone(),
+                base_ref: "HEAD",
+            })?
+        }
+        match dup {
+            .Err(e) => {
+                assert e.code == ERR_GIT
+                assert e.message.contains("already checked out")
+            },
+            .Ok(_) => { assert false },
+        }
+
+        // Remove worktree with keep_branch: true -> directory gone, branch still exists
+        let rm_warns = remove_worktree_opts(repo, wt_path, branch, true)?
+        assert rm_warns.is_empty()
+        assert !(std.sys.Fs.exists(wt_path)?)
+        let verify_br = run_git(repo, ["rev-parse", "--verify", "refs/heads/${branch}"])?
+        assert exit_ok(verify_br.status)
+    }
+}
+
+test "steer_worker_opts repairs dangling tool calls, switches speed/model, warns on corrupt provenance, and rejects missing worktree" {
+    let models_payload = "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\"},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast\"},{\"id\":\"accounts/fireworks/models/kimi-k2p5\"}]}"
+    let mock_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: models_payload,
+        responses: [
+            // Steer 1: speed_override -> ultrafast router
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"steered ultrafast\"}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}",
+                error: "",
+            },
+            // Steer 2: model_override -> @strong (kimi-k2p5)
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/kimi-k2p5\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"escalated to kimi\"}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":15,\"total_tokens\":55}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let mock_layer = mock_state.share()
+    defer std.sync.Shared.release_mutex(move mock_state)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move mock_layer) } {
+        let flavor = std.path.PathFlavor.Posix
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-steer-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        init_temp_repo(repo)?
+
+        let (wt_path, branch) = create_worktree_req(WorktreeRequest {
+            repo: repo.clone(),
+            run_id: "steer-run",
+            worker_name: "w1",
+            state_dir: state.clone(),
+        })?
+
+        // Seed persisted worker state with:
+        //  - dangling unanswered tool_call ("c_b" missing, only "c_a" answered)
+        //  - corrupt provenance.json
+        let wdir = worker_dir(state, "steer-run", "w1")
+        std.sys.Fs.make_dir_all(wdir)?
+        let init_meta = WorkerMeta {
+            run_id: "steer-run",
+            name: "w1",
+            repo: repo.clone(),
+            workspace: wt_path.clone(),
+            branch: branch.clone(),
+            mode: "worktree",
+            model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            speed: "standard",
+            base_url: DEFAULT_BASE_URL,
+            state_dir: state.clone(),
+            created_at_ns: 0i64,
+            max_turns: 4u64,
+            timeout_sec: 45u64,
+            base_ref: "HEAD",
+        }
+        std.sys.Fs.write_atomic(std.path.join_in(flavor, wdir, "meta.json"), std.json.encode(init_meta))?
+        let broken_msgs: Vec<str> = [
+            make_role_message("system", "sys"),
+            make_role_message("user", "task"),
+            build_assistant_message_json(true, "", [
+                ParsedToolCall { id: "c_a", name: "read_file", arguments: "{\"path\":\"hello.txt\"}" },
+                ParsedToolCall { id: "c_b", name: "glob", arguments: "{\"pattern\":\"*.txt\"}" },
+            ]),
+            make_tool_message("c_a", "1: hello world"),
+        ]
+        std.sys.Fs.write_atomic(std.path.join_in(flavor, wdir, "messages.json"), encode_messages_array(broken_msgs))?
+        std.sys.Fs.write_atomic(std.path.join_in(flavor, wdir, "provenance.json"), "{corrupt json")?
+
+        // Steer 1: switch speed to ultrafast (inherits max_turns=4, timeout_sec=45)
+        let s1 = steer_worker_opts(SteerOpts {
+            run_id: "steer-run",
+            worker_name: "w1",
+            message: "Continue on ultrafast",
+            speed_override: "ultrafast",
+            state_dir: state.clone(),
+        })?
+        assert s1.status == "done"
+        assert s1.requested_model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+        assert !s1.model_mismatch
+        assert s1.warnings.len() >= 2u64
+
+        // Confirm repaired tool_call c_b and ultrafast model were sent to Fireworks
+        let req1 = std.sync.Shared.with_mutex(mock_state) { st => st.captured_bodies[0].clone() }
+        assert req1.contains("deepseek-v4p1-flash-1214-ultrafast")
+        assert req1.contains("\"c_b\"")
+        assert req1.contains("aborted (turn interrupted before tool result)")
+
+        // Confirm updated meta.json persisted new speed
+        let meta1 = std.json.decode<WorkerMeta>(std.sys.Fs.read_text(std.path.join_in(flavor, wdir, "meta.json"))?)?
+        assert meta1.speed == "ultrafast"
+        assert meta1.max_turns == 4u64
+        assert meta1.timeout_sec == 45u64
+
+        // Steer 2: escalate model via model_override: "@strong"
+        let s2 = steer_worker_opts(SteerOpts {
+            run_id: "steer-run",
+            worker_name: "w1",
+            message: "Double check with strong model",
+            model_override: "@strong",
+            state_dir: state.clone(),
+        })?
+        assert s2.status == "done"
+        assert s2.requested_model == "accounts/fireworks/models/kimi-k2p5"
+        assert !s2.model_mismatch
+
+        // Remove worktree, then verify steering rejects missing worktree cleanly
+        let _w = remove_worktree_opts(repo, wt_path, branch, false)?
+        let missing_wt = try {
+            steer_worker_opts(SteerOpts {
+                run_id: "steer-run",
+                worker_name: "w1",
+                message: "Should fail",
+                state_dir: state.clone(),
+            })?
+        }
+        match missing_wt {
+            .Err(e) => {
+                assert e.code == ERR_NOT_FOUND
+                assert e.message.contains("no longer exists")
+            },
+            .Ok(_) => { assert false },
+        }
+    }
+}
+
+test "run_worker_opts handles relative '.' repo cleanly in read-only mode" {
+    let mock_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"package.blood\\\",\\\"start_line\\\":1,\\\"end_line\\\":2}\"}}]}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":30}}",
+                error: "",
+            },
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"read package.blood\"}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let mock_layer = mock_state.share()
+    defer std.sync.Shared.release_mutex(move mock_state)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move mock_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-dot-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec { name: "dot", brief: "Read package.blood", repo: ".", mode: "read-only", model: "m1" },
+            WorkerRunOpts { run_id: "r-dot", base_url: DEFAULT_BASE_URL, default_model: "m1", state_dir: dir.join("state")? },
+        )
+        assert res.status == "done"
+        assert res.workspace.starts_with("/")
+        let turn2_body = std.sync.Shared.with_mutex(mock_state) { st => st.captured_bodies[1].clone() }
+        assert turn2_body.contains("fw_swarm")
+    }
+}
+
+test "model_mismatch true on unrelated model, human progress on stderr, combined model+speed steer, and wall-clock deadline" {
+    let models_payload = "{\"data\":[{\"id\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\"},{\"id\":\"accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast\"},{\"id\":\"accounts/fireworks/models/kimi-k2p5\"}]}"
+    let mock_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: models_payload,
+        responses: [
+            // Run 1: requested deepseek-v4p1-flash-1214, returned unrelated kimi-k2p5 -> model_mismatch == true
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/kimi-k2p5\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"done with wrong model\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                error: "",
+            },
+            // Steer with BOTH model_override + speed_override -> ultrafast router
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"accounts/fireworks/models/deepseek-v4p1-flash-1214\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"steered combined\"}}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":5,\"total_tokens\":20}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let mock_layer = mock_state.share()
+    defer std.sync.Shared.release_mutex(move mock_state)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move mock_layer) } {
+        provide { std.sys.Stdio.Capture } {
+            let dir = std.r#test.TempDir.with_prefix("fw-swarm-misc-")?
+            defer dir.close_quiet()
+            let state = dir.join("state")?
+
+            let res = run_worker_opts(
+                TaskSpec {
+                    name: "mm",
+                    brief: "check",
+                    repo: dir.path(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                WorkerRunOpts {
+                    run_id: "r-mm",
+                    base_url: DEFAULT_BASE_URL,
+                    default_model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                    state_dir: state.clone(),
+                    progress: true,
+                },
+            )
+            assert res.status == "done"
+            assert res.model_mismatch
+            assert (std.sys.Stdio.Capture.stdout_text()?).is_empty()
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains("[fw-swarm] mm start")
+            assert err_out.contains("[fw-swarm] mm done")
+
+            // Steer with BOTH model_override and speed_override
+            let s = steer_worker_opts(SteerOpts {
+                run_id: "r-mm",
+                worker_name: "mm",
+                message: "Switch to deepseek-flash at ultrafast",
+                model_override: "deepseek-flash",
+                speed_override: "ultrafast",
+                state_dir: state.clone(),
+            })?
+            assert s.status == "done"
+            assert s.requested_model == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+        }
+    }
+
+    // Wall-clock deadline enforcement using deterministic Clock.Test
+    let wall_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let wall_layer = wall_state.share()
+    defer std.sync.Shared.release_mutex(move wall_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move wall_layer) } {
+        provide { std.sys.Clock.Test } {
+            // Advance clock by 2 seconds on each Clock.now() read; max_wall_sec = 1s triggers deadline!
+            std.sys.Clock.Test.set_step(std.time.millis(2000i64))
+            let dir = std.r#test.TempDir.with_prefix("fw-swarm-wall-")?
+            defer dir.close_quiet()
+            let res = run_worker_opts(
+                TaskSpec { name: "wall", brief: "go", repo: dir.path(), mode: "read-only", model: "m1" },
+                WorkerRunOpts {
+                    run_id: "r-wall",
+                    base_url: DEFAULT_BASE_URL,
+                    default_model: "m1",
+                    state_dir: dir.join("state")?,
+                    max_wall_sec: 1u64,
+                },
+            )
+            assert res.status == "error"
+            assert res.error.contains(ERR_BUDGET)
+            assert res.error.contains("wall-clock deadline")
+        }
+    }
+}
+

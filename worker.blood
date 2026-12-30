@@ -1,10 +1,18 @@
 namespace fw_swarm
 
+pub const CONTEXT_COMPACT_THRESHOLD_BYTES: u64 = 131072u64
+pub const CONTEXT_COMPACT_KEEP_TAIL: u64 = 6u64
+pub const CONTEXT_COMPACT_TOOL_MAX_BYTES: u64 = 1024u64
+priv const MAX_UNTRACKED_DIFF_FILES: u64 = 64u64
+priv const MAX_UNTRACKED_FILE_PATCH_BYTES: u64 = 131072u64
+priv const MAX_TOTAL_PATCH_BYTES: u64 = 2097152u64
+priv const MAX_PARALLEL_RO_TOOLS: u64 = 8u64
+
 pub fn system_prompt_for_mode(mode: str) -> str {
     if mode == "worktree" {
-        "You are a focused coding worker operating inside an isolated git worktree. Use read_file, list_files, grep, write_file, edit_file, and run_bash to complete your assigned slice strictly within the workspace. Run relevant verification checks when you make edits. When complete, call finish with a concise summary including concrete file paths, commands run, and any remaining uncertainties. Never print or exfiltrate secrets."
+        "You are a focused coding worker operating inside an isolated git worktree. Complete your assigned slice strictly within the workspace and run relevant verification checks after edits. When done, call finish with a concise summary including concrete file paths, commands run, and any remaining uncertainties. Never print or exfiltrate secrets."
     } else {
-        "You are a focused read-only investigation worker. Use read_file, list_files, and grep to inspect the workspace and answer your assigned question with concrete file paths and line references. Do not attempt writes or shell execution. When complete, call finish with a concise summary of findings, evidence, and uncertainties."
+        "You are a focused read-only investigation worker. Inspect the workspace to answer your assigned question with concrete file paths and line references. Do not attempt writes or shell execution. When done, call finish with a concise summary of findings, evidence, and uncertainties."
     }
 }
 
@@ -34,6 +42,62 @@ pub fn make_tool_message(tool_call_id: str, content: str) -> str {
     b.to_str() ?? "{}"
 }
 
+pub struct ParsedToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+pub struct ParsedAssistantTurn {
+    pub returned_model: str
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+    pub finish_reason: str = ""
+    pub message_raw: str
+    pub content: str
+    pub tool_calls: Vec<ParsedToolCall>
+}
+
+/// Reconstruct a clean OpenAI-compatible assistant message JSON containing ONLY
+/// `role`, `content` (string or null), and non-empty `tool_calls` — stripping
+/// `reasoning_content` and any non-protocol fields.
+pub fn build_assistant_message_json(
+    content_is_null: bool,
+    content: str,
+    tool_calls: Vec<ParsedToolCall>,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"role\":\"assistant\",\"content\":")
+    if content_is_null {
+        b.push_str("null")
+    } else {
+        std.json.push_str(mut b, content)
+    }
+    if !tool_calls.is_empty() {
+        b.push_str(",\"tool_calls\":[")
+        let n = tool_calls.len()
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            if i > 0u64 {
+                b.push_str(",")
+            }
+            let tc = tool_calls[i]
+            b.push_str("{\"id\":")
+            std.json.push_str(mut b, tc.id)
+            b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            std.json.push_str(mut b, tc.name)
+            b.push_str(",\"arguments\":")
+            std.json.push_str(mut b, tc.arguments)
+            b.push_str("}}")
+            continue(i + 1u64)
+        }
+        b.push_str("]")
+    }
+    b.push_str("}")
+    b.to_str() ?? "{\"role\":\"assistant\",\"content\":\"\"}"
+}
+
 pub fn encode_messages_array(messages: Vec<str>) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("[")
@@ -52,135 +116,470 @@ pub fn encode_messages_array(messages: Vec<str>) -> str {
 
 pub fn decode_messages_array(json_text: str) -> Vec<str> fails { SwarmError } {
     let c = std.json.Cursor.new(json_text)
+    let root_kind = c.kind() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid messages.json: ${e.format()}") }
+    }
+    if !(root_kind is std.json.Kind.Array) {
+        fail swarm_err(ERR_BAD_JSON, "messages.json must be a JSON array")
+    }
     let out: Vec<str> = []
     loop {
         let elem_opt = c.next_elem() catch {
-            e => { fail swarm_err("bad_json", "invalid messages.json: ${e.format()}") }
+            e => { fail swarm_err(ERR_BAD_JSON, "invalid messages.json: ${e.format()}") }
         }
         let elem = match elem_opt {
             .Some(el) => el,
             .None => { break },
         }
         let raw = elem.raw() catch {
-            e => { fail swarm_err("bad_json", "invalid message element: ${e.format()}") }
+            e => { fail swarm_err(ERR_BAD_JSON, "invalid message element: ${e.format()}") }
         }
         let s = std.text.from_utf8_slice(raw) catch {
-            _ => { fail swarm_err("bad_json", "non-utf8 message in messages.json") }
+            std.Malformed { at } => { fail swarm_err(ERR_BAD_JSON, "non-utf8 message in messages.json at byte ${at}") }
         }
         out.push(s)
     }
     out
 }
 
-pub fn build_chat_request(model: str, messages: Vec<str>, mode: str) -> str {
+pub fn build_chat_request_opts(
+    model: str,
+    messages: Vec<str>,
+    tools_json: str,
+    max_tokens: u64,
+    temperature: f64,
+) -> str {
+    let eff_max = if max_tokens == 0u64 { DEFAULT_MAX_TOKENS } else { max_tokens }
     let b = std.bytes.Bytes.new()
     b.push_str("{\"model\":")
     std.json.push_str(mut b, model)
     b.push_str(",\"messages\":")
     b.push_str(encode_messages_array(messages))
     b.push_str(",\"tools\":")
-    b.push_str(tool_schemas_json(mode))
-    b.push_str(",\"tool_choice\":\"auto\"}")
+    b.push_str(tools_json)
+    b.push_str(",\"tool_choice\":\"auto\",\"max_tokens\":")
+    b.push_u64(eff_max)
+    if temperature >= 0.0f64 {
+        b.push_str(",\"temperature\":")
+        b.push_str(std.json.encode(temperature))
+    }
+    b.push_str("}")
     b.to_str() ?? "{}"
 }
 
-pub struct ParsedToolCall {
-    pub id: str
-    pub name: str
-    pub arguments: str
+pub fn build_chat_request(model: str, messages: Vec<str>, mode: str) -> str {
+    build_chat_request_opts(model, messages, tool_schemas_json(mode), DEFAULT_MAX_TOKENS, -1.0f64)
 }
 
-pub struct ParsedAssistantTurn {
-    pub returned_model: str
-    pub prompt_tokens: u64
-    pub completion_tokens: u64
-    pub total_tokens: u64
-    pub message_raw: str
-    pub content: str
-    pub tool_calls: Vec<ParsedToolCall>
-}
+// ============================================================================
+// Chat Response Parsing (protocol-safe, zero silent_catch, strips reasoning)
+// ============================================================================
 
-pub fn parse_chat_response(body_json: str) -> ParsedAssistantTurn fails { SwarmError } {
-    let c = std.json.Cursor.new(body_json)
-    let returned_model = (c.opt_str("model") catch { _ => .None }) ?? ""
-    let prompt_tokens: u64 = 0u64
-    let completion_tokens: u64 = 0u64
-    let total_tokens: u64 = 0u64
-
-    match c.get_field("usage") catch { _ => .None } {
-        .Some(uc) => {
-            prompt_tokens = (uc.opt_u64("prompt_tokens") catch { _ => .None }) ?? 0u64
-            completion_tokens = (uc.opt_u64("completion_tokens") catch { _ => .None }) ?? 0u64
-            total_tokens = (uc.opt_u64("total_tokens") catch { _ => .None }) ?? (prompt_tokens + completion_tokens)
-        },
-        .None => (),
+priv fn opt_str_or_null(c: std.json.Cursor, key: str) -> str fails { SwarmError } {
+    let field_opt = c.get_field(key) catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid JSON reading '${key}': ${e.format()}") }
     }
-
-    let choices_cur = match c.get_field("choices") catch {
-        e => { fail swarm_err("bad_json", "invalid chat response JSON: ${e.format()}") }
-    } {
-        .Some(cc) => cc,
-        .None => { fail swarm_err("bad_json", "chat response missing 'choices'") },
-    }
-    let first_choice = match choices_cur.next_elem() catch {
-        e => { fail swarm_err("bad_json", "invalid choices[0]: ${e.format()}") }
-    } {
-        .Some(ch) => ch,
-        .None => { fail swarm_err("bad_json", "chat response has empty 'choices'") },
-    }
-    let msg_cur = match first_choice.get_field("message") catch {
-        e => { fail swarm_err("bad_json", "invalid choice.message: ${e.format()}") }
-    } {
-        .Some(mc) => mc,
-        .None => { fail swarm_err("bad_json", "choice missing 'message'") },
-    }
-    let msg_raw_bytes = msg_cur.raw() catch {
-        e => { fail swarm_err("bad_json", "could not read message raw bytes: ${e.format()}") }
-    }
-    let message_raw = std.text.from_utf8_slice(msg_raw_bytes) catch {
-        _ => { fail swarm_err("bad_json", "non-utf8 message in chat response") }
-    }
-    let content = match msg_cur.get_field("content") catch { _ => .None } {
-        .Some(cc) => cc.as_str() catch { _ => "" },
+    match field_opt {
         .None => "",
-    }
-    let tool_calls: Vec<ParsedToolCall> = []
-    match msg_cur.get_field("tool_calls") catch { _ => .None } {
-        .Some(tcs_raw) => {
-            let tcs = tcs_raw
-            loop {
-                let tc_opt = tcs.next_elem() catch { _ => .None }
-                let tc = match tc_opt {
-                    .Some(t) => t,
-                    .None => { break },
+        .Some(vc) => {
+            let k = vc.kind() catch {
+                e => { fail swarm_err(ERR_BAD_JSON, "invalid '${key}' value: ${e.format()}") }
+            }
+            if k is std.json.Kind.Null {
+                ""
+            } else if k is std.json.Kind.Str {
+                vc.as_str() catch {
+                    e => { fail swarm_err(ERR_BAD_JSON, "invalid string for '${key}': ${e.format()}") }
                 }
-                let id = (tc.opt_str("id") catch { _ => .None }) ?? ""
-                let name: str = ""
-                let arguments: str = "{}"
-                match tc.get_field("function") catch { _ => .None } {
-                    .Some(fc) => {
-                        name = (fc.opt_str("name") catch { _ => .None }) ?? ""
-                        arguments = (fc.opt_str("arguments") catch { _ => .None }) ?? "{}"
+            } else {
+                fail swarm_err(ERR_BAD_JSON, "field '${key}' must be a string or null")
+            }
+        },
+    }
+}
+
+priv fn opt_u64_or_null(c: std.json.Cursor, key: str) -> Option<u64> fails { SwarmError } {
+    let field_opt = c.get_field(key) catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid JSON reading '${key}': ${e.format()}") }
+    }
+    match field_opt {
+        .None => .None,
+        .Some(vc) => {
+            let k = vc.kind() catch {
+                e => { fail swarm_err(ERR_BAD_JSON, "invalid '${key}' value: ${e.format()}") }
+            }
+            if k is std.json.Kind.Null {
+                .None
+            } else {
+                let v = vc.as_u64() catch {
+                    e => { fail swarm_err(ERR_BAD_JSON, "field '${key}' must be a non-negative integer: ${e.format()}") }
+                }
+                .Some(v)
+            }
+        },
+    }
+}
+
+priv fn extract_api_error_from_cursor(c: std.json.Cursor) -> Option<str> {
+    let err_opt = c.get_field("error") catch { std.json.Bad { .. } => .None }
+    match err_opt {
+        .Some(ec) => {
+            let ek = ec.kind() catch { std.json.Bad { .. } => { return .None } }
+            if ek is std.json.Kind.Str {
+                let s = ec.as_str() catch { std.json.Bad { .. } => { return .None } }
+                if !s.is_empty() {
+                    return .Some(s)
+                }
+            } else if ek is std.json.Kind.Object {
+                let m = ec.opt_str("message") catch { std.json.Bad { .. } => .None }
+                match m {
+                    .Some(msg) => {
+                        if !msg.is_empty() {
+                            return .Some(msg)
+                        }
                     },
                     .None => (),
                 }
-                if !name.is_empty() {
-                    tool_calls.push(ParsedToolCall { id, name, arguments })
-                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn synthesize_tool_call_id(turn_hint: u64, idx: u64, name: str) -> str {
+    let clean = sanitize_id(name)
+    if turn_hint > 0u64 {
+        "call_${turn_hint}_${idx + 1u64}_${clean}"
+    } else {
+        "call_${idx + 1u64}_${clean}"
+    }
+}
+
+pub fn parse_chat_response(body_json: str, turn_hint: u64 = 0u64) -> ParsedAssistantTurn fails { SwarmError } {
+    let c = std.json.Cursor.new(body_json)
+    let root_kind = c.kind() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid chat response JSON: ${e.format()}") }
+    }
+    if !(root_kind is std.json.Kind.Object) {
+        fail swarm_err(ERR_BAD_JSON, "chat response must be a JSON object")
+    }
+
+    let choices_opt = c.get_field("choices") catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid chat response JSON: ${e.format()}") }
+    }
+    let choices_cur = match choices_opt {
+        .Some(cc) => cc,
+        .None => {
+            match extract_api_error_from_cursor(c) {
+                .Some(msg) => { fail swarm_err(ERR_HTTP, "Fireworks API error: ${msg}") },
+                .None => { fail swarm_err(ERR_BAD_JSON, "chat response missing 'choices'") },
+            }
+        },
+    }
+    let choices_kind = choices_cur.kind() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid 'choices' field: ${e.format()}") }
+    }
+    if !(choices_kind is std.json.Kind.Array) {
+        fail swarm_err(ERR_BAD_JSON, "chat response 'choices' must be an array")
+    }
+    let first_choice = match choices_cur.next_elem() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid choices[0]: ${e.format()}") }
+    } {
+        .Some(ch) => ch,
+        .None => { fail swarm_err(ERR_BAD_JSON, "chat response has empty 'choices'") },
+    }
+    let fc_kind = first_choice.kind() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid choices[0]: ${e.format()}") }
+    }
+    if !(fc_kind is std.json.Kind.Object) {
+        fail swarm_err(ERR_BAD_JSON, "choices[0] must be a JSON object")
+    }
+
+    let returned_model = opt_str_or_null(c, "model")?
+    let finish_reason = opt_str_or_null(first_choice, "finish_reason")?
+
+    let prompt_tokens: u64 = 0u64
+    let completion_tokens: u64 = 0u64
+    let total_tokens: u64 = 0u64
+    let usage_opt = c.get_field("usage") catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid 'usage' field: ${e.format()}") }
+    }
+    match usage_opt {
+        .Some(uc) => {
+            let uk = uc.kind() catch {
+                e => { fail swarm_err(ERR_BAD_JSON, "invalid 'usage' value: ${e.format()}") }
+            }
+            if uk is std.json.Kind.Object {
+                prompt_tokens = opt_u64_or_null(uc, "prompt_tokens")? ?? 0u64
+                completion_tokens = opt_u64_or_null(uc, "completion_tokens")? ?? 0u64
+                total_tokens = opt_u64_or_null(uc, "total_tokens")? ?? (prompt_tokens + completion_tokens)
+            } else if !(uk is std.json.Kind.Null) {
+                fail swarm_err(ERR_BAD_JSON, "chat response 'usage' must be an object or null")
             }
         },
         .None => (),
     }
+
+    let msg_cur = match first_choice.get_field("message") catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid choice.message: ${e.format()}") }
+    } {
+        .Some(mc) => mc,
+        .None => { fail swarm_err(ERR_BAD_JSON, "choice missing 'message'") },
+    }
+    let msg_kind = msg_cur.kind() catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid choice.message: ${e.format()}") }
+    }
+    if !(msg_kind is std.json.Kind.Object) {
+        fail swarm_err(ERR_BAD_JSON, "choice.message must be a JSON object")
+    }
+
+    let content = ""
+    let content_is_null = false
+    let content_opt = msg_cur.get_field("content") catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid message.content: ${e.format()}") }
+    }
+    match content_opt {
+        .None => {
+            content_is_null = true
+        },
+        .Some(cc) => {
+            let ck = cc.kind() catch {
+                e => { fail swarm_err(ERR_BAD_JSON, "invalid message.content: ${e.format()}") }
+            }
+            if ck is std.json.Kind.Null {
+                content_is_null = true
+            } else if ck is std.json.Kind.Str {
+                content = cc.as_str() catch {
+                    e => { fail swarm_err(ERR_BAD_JSON, "invalid string for message.content: ${e.format()}") }
+                }
+            } else {
+                fail swarm_err(ERR_BAD_JSON, "message.content must be a string or null")
+            }
+        },
+    }
+
+    let tool_calls: Vec<ParsedToolCall> = []
+    let tcs_opt = msg_cur.get_field("tool_calls") catch {
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid message.tool_calls: ${e.format()}") }
+    }
+    match tcs_opt {
+        .None => (),
+        .Some(tcs_raw) => {
+            let tk = tcs_raw.kind() catch {
+                e => { fail swarm_err(ERR_BAD_JSON, "invalid message.tool_calls: ${e.format()}") }
+            }
+            if tk is std.json.Kind.Null {
+                ()
+            } else if tk is std.json.Kind.Array {
+                let tcs = tcs_raw
+                let idx: u64 = 0u64
+                loop {
+                    let tc_opt = tcs.next_elem() catch {
+                        e => { fail swarm_err(ERR_BAD_JSON, "malformed tool_calls[${idx}]: ${e.format()}") }
+                    }
+                    let tc = match tc_opt {
+                        .Some(t) => t,
+                        .None => { break },
+                    }
+                    let tc_kind = tc.kind() catch {
+                        e => { fail swarm_err(ERR_BAD_JSON, "malformed tool_calls[${idx}]: ${e.format()}") }
+                    }
+                    if !(tc_kind is std.json.Kind.Object) {
+                        fail swarm_err(ERR_BAD_JSON, "tool_calls[${idx}] must be a JSON object")
+                    }
+                    let raw_id = opt_str_or_null(tc, "id")?
+                    let func_opt = tc.get_field("function") catch {
+                        e => { fail swarm_err(ERR_BAD_JSON, "invalid tool_calls[${idx}].function: ${e.format()}") }
+                    }
+                    let fc = match func_opt {
+                        .Some(f) => f,
+                        .None => { fail swarm_err(ERR_BAD_JSON, "tool_calls[${idx}] missing 'function' object") },
+                    }
+                    let fk = fc.kind() catch {
+                        e => { fail swarm_err(ERR_BAD_JSON, "invalid tool_calls[${idx}].function: ${e.format()}") }
+                    }
+                    if !(fk is std.json.Kind.Object) {
+                        fail swarm_err(ERR_BAD_JSON, "tool_calls[${idx}].function must be a JSON object")
+                    }
+                    let raw_name = opt_str_or_null(fc, "name")?
+                    let name = raw_name.trim()
+                    if name.is_empty() {
+                        fail swarm_err(ERR_BAD_JSON, "tool_calls[${idx}] has empty function.name")
+                    }
+                    let arguments = "{}"
+                    let args_opt = fc.get_field("arguments") catch {
+                        e => { fail swarm_err(ERR_BAD_JSON, "invalid tool_calls[${idx}].function.arguments: ${e.format()}") }
+                    }
+                    match args_opt {
+                        .None => (),
+                        .Some(ac) => {
+                            let ak = ac.kind() catch {
+                                e => { fail swarm_err(ERR_BAD_JSON, "invalid tool_calls[${idx}].function.arguments: ${e.format()}") }
+                            }
+                            if ak is std.json.Kind.Null {
+                                ()
+                            } else if ak is std.json.Kind.Str {
+                                arguments = ac.as_str() catch {
+                                    e => { fail swarm_err(ERR_BAD_JSON, "invalid string for tool_calls[${idx}].function.arguments: ${e.format()}") }
+                                }
+                            } else if ak is std.json.Kind.Object {
+                                let raw_b = ac.raw() catch {
+                                    e => { fail swarm_err(ERR_BAD_JSON, "could not read arguments object: ${e.format()}") }
+                                }
+                                arguments = std.text.from_utf8_slice(raw_b) catch {
+                                    std.Malformed { at } => { fail swarm_err(ERR_BAD_JSON, "non-utf8 tool arguments at byte ${at}") }
+                                }
+                            } else {
+                                fail swarm_err(ERR_BAD_JSON, "tool_calls[${idx}].function.arguments must be a string, object, or null")
+                            }
+                        },
+                    }
+                    let eff_id = if raw_id.trim().is_empty() {
+                        synthesize_tool_call_id(turn_hint, idx, name)
+                    } else {
+                        raw_id
+                    }
+                    tool_calls.push(ParsedToolCall { id: eff_id, name, arguments })
+                    idx += 1u64
+                }
+            } else {
+                fail swarm_err(ERR_BAD_JSON, "message.tool_calls must be an array or null")
+            }
+        },
+    }
+
+    let emit_null_content = content_is_null && !tool_calls.is_empty()
+    let message_raw = build_assistant_message_json(emit_null_content, content, tool_calls)
     ParsedAssistantTurn {
         returned_model,
         prompt_tokens,
         completion_tokens,
         total_tokens,
+        finish_reason,
         message_raw,
         content,
         tool_calls,
     }
 }
+
+// ============================================================================
+// Context Compaction & Dangling Tool Call Repair
+// ============================================================================
+
+priv fn total_messages_bytes(messages: Vec<str>) -> u64 {
+    let total: u64 = 0u64
+    for m in messages {
+        total += m.len() + 1u64
+    }
+    total
+}
+
+/// Compact older `role: "tool"` outputs when total serialized message bytes exceed
+/// `threshold_bytes`, keeping system prompt (index 0), initial user brief (index 1),
+/// and the most recent `CONTEXT_COMPACT_KEEP_TAIL` messages intact.
+pub fn compact_messages_if_needed(mut messages: Vec<str>, threshold_bytes: u64) -> (bool, u64, u64) {
+    let before_bytes = total_messages_bytes(messages)
+    let n = messages.len()
+    if before_bytes <= threshold_bytes || n <= 2u64 + CONTEXT_COMPACT_KEEP_TAIL {
+        return (false, before_bytes, before_bytes)
+    }
+    let compact_end = n - CONTEXT_COMPACT_KEEP_TAIL
+    let did_compact = false
+    loop (i: u64 = 2u64) {
+        if i >= compact_end { break }
+        let msg = messages[i]
+        let c = std.json.Cursor.new(msg)
+        let role = (c.opt_str("role") catch { std.json.Bad { .. } => .None }) ?? ""
+        if role == "tool" {
+            let call_id = (c.opt_str("tool_call_id") catch { std.json.Bad { .. } => .None }) ?? ""
+            let content = (c.opt_str("content") catch { std.json.Bad { .. } => .None }) ?? ""
+            if content.len() > CONTEXT_COMPACT_TOOL_MAX_BYTES
+                && !content.starts_with("[compacted earlier tool output]\n")
+            {
+                let compacted = "[compacted earlier tool output]\n${truncate_head_tail(content, CONTEXT_COMPACT_TOOL_MAX_BYTES)}"
+                messages[i] = make_tool_message(call_id, compacted)
+                did_compact = true
+            }
+        }
+        continue(i + 1u64)
+    }
+    let after_bytes = if did_compact { total_messages_bytes(messages) } else { before_bytes }
+    (did_compact, before_bytes, after_bytes)
+}
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// If the transcript ends with an assistant message containing `tool_calls` whose
+/// `id`s are not all answered by trailing `role: "tool"` messages (e.g. crash/timeout
+/// mid-turn), synthesize `"aborted (turn interrupted before tool result)"` replies so
+/// steering remains 100% OpenAI protocol-valid.
+pub fn repair_dangling_tool_calls(mut messages: Vec<str>) -> Option<str> {
+    let n = messages.len()
+    if n == 0u64 {
+        return .None
+    }
+    let answered: Vec<str> = []
+    let pos = n
+    loop {
+        if pos == 0u64 { break }
+        let idx = pos - 1u64
+        let c = std.json.Cursor.new(messages[idx])
+        let role = (c.opt_str("role") catch { std.json.Bad { .. } => .None }) ?? ""
+        if role == "tool" {
+            let cid = (c.opt_str("tool_call_id") catch { std.json.Bad { .. } => .None }) ?? ""
+            if !cid.is_empty() {
+                answered.push(cid)
+            }
+            pos = idx
+            continue
+        }
+        if role != "assistant" {
+            return .None
+        }
+        let tcs_opt = c.get_field("tool_calls") catch { std.json.Bad { .. } => .None }
+        let tcs_cur = match tcs_opt {
+            .Some(tc) => tc,
+            .None => { return .None },
+        }
+        let tk = tcs_cur.kind() catch { std.json.Bad { .. } => { return .None } }
+        if !(tk is std.json.Kind.Array) {
+            return .None
+        }
+        let missing: Vec<str> = []
+        let iter = tcs_cur
+        loop {
+            let elem_opt = iter.next_elem() catch { std.json.Bad { .. } => .None }
+            let elem = match elem_opt {
+                .Some(e) => e,
+                .None => { break },
+            }
+            let tc_id = (elem.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? ""
+            if !tc_id.is_empty() && !vec_contains_str(answered, tc_id) {
+                missing.push(tc_id)
+            }
+        }
+        if missing.is_empty() {
+            return .None
+        }
+        for mid in missing {
+            messages.push(make_tool_message(mid, "aborted (turn interrupted before tool result)"))
+        }
+        return .Some("repaired ${missing.len()} unanswered tool_call(s) from interrupted turn before steering")
+    }
+    .None
+}
+
+// ============================================================================
+// Git, Worktree, Diff & Cleanup
+// ============================================================================
 
 pub fn worker_dir(state_dir: str, run_id: str, name: str) -> str {
     let f = std.path.PathFlavor.Posix
@@ -189,6 +588,9 @@ pub fn worker_dir(state_dir: str, run_id: str, name: str) -> str {
 
 pub fn run_git(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { SwarmError } {
     let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.pager=cat")
     for a in args {
         std.sys.arg(mut cmd, a)
     }
@@ -197,83 +599,306 @@ pub fn run_git(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Proce
     }
     std.sys.timeout(mut cmd, 60000000000u64)
     std.sys.Process.run_status(cmd) catch {
-        e => { fail swarm_err("git", "failed to execute git: ${e.path}") }
+        e => { fail swarm_err(ERR_GIT, "failed to execute git (${e.path}): ${e.kind.message()}") }
     }
 }
 
-pub fn create_worktree(
-    repo: str,
-    run_id: str,
-    worker_name: str,
-    state_dir: str,
-) -> (str, str) needs { std.sys.Process, std.sys.Fs } fails { SwarmError } {
-    let norm_repo = std.path.normalize(repo)
-    let wt_base = std.path.join_in(std.path.PathFlavor.Posix, worker_dir(state_dir, run_id, worker_name), "worktree")
-    let abs_wt = if std.path.is_abs_in(std.path.PathFlavor.Posix, wt_base) {
-        std.path.normalize(wt_base)
+priv fn resolve_git_lock_path(abs_repo: str, fallback_dir: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let flavor = std.path.PathFlavor.Posix
+    let dot_git = std.path.join_in(flavor, abs_repo, ".git")
+    match try { std.sys.Fs.lstat(dot_git)? } {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Dir {
+                return std.path.join_in(flavor, dot_git, "fw-swarm.lock")
+            }
+        },
+        .Err(_) => (),
+    }
+    let rev_args: Vec<str> = ["rev-parse", "--git-common-dir"]
+    match try { run_git(abs_repo, rev_args)? } {
+        .Ok(out) => {
+            if exit_ok(out.status) {
+                let raw = out.stdout.trim()
+                if !raw.is_empty() {
+                    let common_dir = if std.path.is_abs_in(flavor, raw) {
+                        std.path.normalize_in(flavor, raw)
+                    } else {
+                        std.path.normalize_in(flavor, std.path.join_in(flavor, abs_repo, raw))
+                    }
+                    match try { std.sys.Fs.lstat(common_dir)? } {
+                        .Ok(st) => {
+                            if st.kind is std.sys.FileKind.Dir {
+                                return std.path.join_in(flavor, common_dir, "fw-swarm.lock")
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    std.path.join_in(flavor, fallback_dir, "fw-swarm-git.lock")
+}
+
+pub fn create_worktree_req(req: WorktreeRequest) -> (str, str) needs { std.sys.Process, std.sys.Fs } fails { SwarmError } {
+    let flavor = std.path.PathFlavor.Posix
+    let abs_repo = std.path.resolve(req.repo) catch {
+        std.sys.IoError { kind, path } => {
+            fail swarm_err(ERR_IO, "could not resolve repo ${path}: ${kind.message()}")
+        }
+    }
+    let eff_state = if req.state_dir.trim().is_empty() { DEFAULT_STATE_DIR.clone() } else { req.state_dir.trim() }
+    let wt_base = std.path.join_in(flavor, worker_dir(eff_state, req.run_id, req.worker_name), "worktree")
+    let abs_wt = if std.path.is_abs_in(flavor, wt_base) {
+        std.path.normalize_in(flavor, wt_base)
     } else {
-        std.path.normalize(std.path.join_in(std.path.PathFlavor.Posix, norm_repo, wt_base))
+        std.path.normalize_in(flavor, std.path.join_in(flavor, abs_repo, wt_base))
     }
-    let parent = std.path.parent_in(std.path.PathFlavor.Posix, abs_wt) catch { _ => norm_repo }
+    let parent = std.path.parent_in(flavor, abs_wt) catch {
+        std.NotFound => abs_repo.clone()
+    }
     std.sys.Fs.make_dir_all(parent) catch {
-        e => { fail swarm_err("io", "could not create worktree parent ${parent}: ${e.path}") }
+        std.sys.IoError { kind, path } => {
+            fail swarm_err(ERR_IO, "could not create worktree parent ${path}: ${kind.message()}")
+        }
     }
-    let branch = "fw-swarm/${sanitize_id(run_id)}/${sanitize_id(worker_name)}"
-    let args: Vec<str> = []
-    args.push("worktree")
-    args.push("add")
-    args.push("-B")
-    args.push(branch.clone())
-    args.push(abs_wt.clone())
-    args.push("HEAD")
-    let out = run_git(norm_repo, args)?
+
+    let lock_path = resolve_git_lock_path(abs_repo, parent)
+    let lock = std.sys.Fs.lock_path(lock_path, std.sys.Fs.Lock.Kind.Exclusive) catch {
+        std.sys.IoError { kind, path } => {
+            fail swarm_err(ERR_IO, "could not lock ${path}: ${kind.message()}")
+        }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    // Prune stale worktree administrative entries first.
+    let prune_args: Vec<str> = ["worktree", "prune"]
+    let _prune_out = run_git(abs_repo, prune_args)?
+
+    let branch = "fw-swarm/${sanitize_id(req.run_id)}/${sanitize_id(req.worker_name)}"
+    let list_args: Vec<str> = ["worktree", "list", "--porcelain"]
+    let list_out = run_git(abs_repo, list_args)?
+    if !exit_ok(list_out.status) {
+        fail swarm_err(ERR_GIT, "git worktree list failed: ${list_out.stderr.trim()}")
+    }
+    let target_ref_line = "branch refs/heads/${branch}"
+    for line in list_out.stdout.lines() {
+        if line.trim() == target_ref_line {
+            fail swarm_err(ERR_GIT, "branch '${branch}' is already checked out in an active worktree")
+        }
+    }
+
+    let base_ref = if req.base_ref.trim().is_empty() { "HEAD" } else { req.base_ref.trim() }
+    let add_args: Vec<str> = ["worktree", "add", "-b", branch.clone(), abs_wt.clone(), base_ref]
+    let out = run_git(abs_repo, add_args)?
     if !exit_ok(out.status) {
-        fail swarm_err("git", "git worktree add failed: ${out.stderr.trim()}")
+        fail swarm_err(ERR_GIT, "git worktree add failed: ${out.stderr.trim()}")
     }
     (abs_wt, branch)
 }
 
-pub fn git_diff_stat(workspace: str) -> str needs { std.sys.Process } {
-    let args: Vec<str> = []
-    args.push("diff")
-    args.push("--stat")
-    args.push("HEAD")
-    let out = try { run_git(workspace, args)? } catch { _ => { return "" } }
-    if !exit_ok(out.status) {
-        return ""
+priv fn split_nul(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if raw.byte(i) == 0u8 {
+            if i > start {
+                out.push(raw[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        continue(i + 1u64)
     }
-    out.stdout.trim()
+    if start < n {
+        out.push(raw[start..n].clone())
+    }
+    out
+}
+
+pub fn list_untracked_files_checked(workspace: str) -> (Vec<str>, Vec<str>) needs { std.sys.Process } {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
+    let warnings: Vec<str> = []
+    let out = match try { run_git(workspace, args)? } {
+        .Ok(o) => o,
+        .Err(e) => {
+            warnings.push("git ls-files failed: ${format_error(e)}")
+            return ([], warnings)
+        },
+    }
+    if !exit_ok(out.status) {
+        warnings.push("git ls-files failed: ${out.stderr.trim()}")
+        return ([], warnings)
+    }
+    (split_nul(out.stdout), warnings)
+}
+
+pub fn list_untracked_files(workspace: str) -> Vec<str> needs { std.sys.Process } {
+    let (files, _warnings) = list_untracked_files_checked(workspace)
+    files
+}
+
+pub fn git_diff_stat_checked(workspace: str) -> (str, Vec<str>) needs { std.sys.Process } {
+    let warnings: Vec<str> = []
+    let stat_buf = std.bytes.Bytes.new()
+    let args: Vec<str> = ["diff", "--stat", "HEAD"]
+    match try { run_git(workspace, args)? } {
+        .Ok(out) => {
+            if exit_ok(out.status) {
+                let trimmed = out.stdout.trim()
+                if !trimmed.is_empty() {
+                    stat_buf.push_str(trimmed)
+                }
+            } else {
+                warnings.push("git diff --stat HEAD failed: ${out.stderr.trim()}")
+            }
+        },
+        .Err(e) => {
+            warnings.push("git diff --stat HEAD failed: ${format_error(e)}")
+        },
+    }
+    let (untracked, u_warns) = list_untracked_files_checked(workspace)
+    for w in u_warns {
+        warnings.push(w.clone())
+    }
+    let un = untracked.len()
+    let shown: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= un { break }
+        if shown >= MAX_UNTRACKED_DIFF_FILES {
+            let rem = un - shown
+            if !stat_buf.is_empty() {
+                stat_buf.push_str("\n")
+            }
+            stat_buf.push_str(" ... (${rem} more untracked file(s))")
+            break
+        }
+        if !stat_buf.is_empty() {
+            stat_buf.push_str("\n")
+        }
+        stat_buf.push_str(" ${untracked[i]} | (untracked new file)")
+        shown += 1u64
+        continue(i + 1u64)
+    }
+    (stat_buf.to_str() ?? "", warnings)
+}
+
+pub fn git_diff_patch_checked(workspace: str) -> (str, Vec<str>) needs { std.sys.Process } {
+    let warnings: Vec<str> = []
+    let patch_buf = std.bytes.Bytes.new()
+    let args: Vec<str> = ["diff", "HEAD"]
+    match try { run_git(workspace, args)? } {
+        .Ok(out) => {
+            if exit_ok(out.status) {
+                if !out.stdout.is_empty() {
+                    patch_buf.push_str(out.stdout)
+                }
+            } else {
+                warnings.push("git diff HEAD failed: ${out.stderr.trim()}")
+            }
+        },
+        .Err(e) => {
+            warnings.push("git diff HEAD failed: ${format_error(e)}")
+        },
+    }
+    let (untracked, u_warns) = list_untracked_files_checked(workspace)
+    for w in u_warns {
+        warnings.push(w.clone())
+    }
+    let un = untracked.len()
+    let count: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= un { break }
+        if count >= MAX_UNTRACKED_DIFF_FILES {
+            warnings.push("untracked patch generation capped at ${MAX_UNTRACKED_DIFF_FILES} files (${un - count} omitted)")
+            break
+        }
+        if patch_buf.len() >= MAX_TOTAL_PATCH_BYTES {
+            warnings.push("total patch output capped at ${MAX_TOTAL_PATCH_BYTES} bytes")
+            break
+        }
+        let rel = untracked[i]
+        let uargs: Vec<str> = ["diff", "--no-index", "--", "/dev/null", rel.clone()]
+        match try { run_git(workspace, uargs)? } {
+            .Ok(uout) => {
+                let code = exit_code_of(uout.status)
+                // `git diff --no-index` returns exit code 1 when files differ, 0 when identical.
+                if uout.timed_out || (code != 0i32 && code != 1i32) {
+                    warnings.push("git diff --no-index for '${rel}' failed: ${uout.stderr.trim()}")
+                } else if !uout.stdout.is_empty() {
+                    if !patch_buf.is_empty() {
+                        let cur_len = patch_buf.len()
+                        let view_b = patch_buf.view_of()
+                        if view_b[cur_len - 1u64] != '\n' {
+                            patch_buf.push_byte('\n')
+                        }
+                    }
+                    if uout.stdout.len() > MAX_UNTRACKED_FILE_PATCH_BYTES {
+                        warnings.push("truncated untracked diff for '${rel}' at ${MAX_UNTRACKED_FILE_PATCH_BYTES} bytes")
+                        patch_buf.push_str(truncate_text(uout.stdout, MAX_UNTRACKED_FILE_PATCH_BYTES))
+                        patch_buf.push_byte('\n')
+                    } else {
+                        patch_buf.push_str(uout.stdout)
+                    }
+                }
+            },
+            .Err(e) => {
+                warnings.push("git diff --no-index for '${rel}' failed: ${format_error(e)}")
+            },
+        }
+        count += 1u64
+        continue(i + 1u64)
+    }
+    (patch_buf.to_str() ?? "", warnings)
+}
+
+pub fn git_diff_stat(workspace: str) -> str needs { std.sys.Process } {
+    let (stat, _warnings) = git_diff_stat_checked(workspace)
+    stat
 }
 
 pub fn git_diff_patch(workspace: str) -> str needs { std.sys.Process } {
-    let args: Vec<str> = []
-    args.push("diff")
-    args.push("HEAD")
-    let out = try { run_git(workspace, args)? } catch { _ => { return "" } }
+    let (patch, _warnings) = git_diff_patch_checked(workspace)
+    patch
+}
+
+pub fn remove_worktree_opts(
+    repo: str,
+    workspace: str,
+    branch: str,
+    keep_branch: bool,
+) -> Vec<str> needs { std.sys.Process } fails { SwarmError } {
+    let args: Vec<str> = ["worktree", "remove", "--force", workspace.clone()]
+    let out = run_git(repo, args)?
     if !exit_ok(out.status) {
-        return ""
+        fail swarm_err(ERR_GIT, "git worktree remove failed: ${out.stderr.trim()}")
     }
-    out.stdout
+    let warnings: Vec<str> = []
+    if !keep_branch && !branch.is_empty() {
+        let bargs: Vec<str> = ["branch", "-D", branch.clone()]
+        match try { run_git(repo, bargs)? } {
+            .Ok(bout) => {
+                if !exit_ok(bout.status) {
+                    warnings.push("git branch -D '${branch}' failed: ${bout.stderr.trim()}")
+                }
+            },
+            .Err(e) => {
+                warnings.push("failed to delete branch '${branch}': ${format_error(e)}")
+            },
+        }
+    }
+    warnings
 }
 
 pub fn remove_worktree(repo: str, workspace: str, branch: str) needs { std.sys.Process } fails { SwarmError } {
-    let args: Vec<str> = []
-    args.push("worktree")
-    args.push("remove")
-    args.push("--force")
-    args.push(workspace.clone())
-    let out = run_git(repo, args)?
-    if !exit_ok(out.status) {
-        fail swarm_err("git", "git worktree remove failed: ${out.stderr.trim()}")
-    }
-    if !branch.is_empty() {
-        let bargs: Vec<str> = []
-        bargs.push("branch")
-        bargs.push("-D")
-        bargs.push(branch.clone())
-        let _ = run_git(repo, bargs) catch { _ => { return () } }
-    }
+    let _warnings = remove_worktree_opts(repo, workspace, branch, false)?
 }
+
+// ============================================================================
+// State Persistence & Progress Formatting
+// ============================================================================
 
 priv fn persist_worker_state(
     wdir: str,
@@ -283,47 +908,271 @@ priv fn persist_worker_state(
     result: WorkerResult,
 ) needs { std.sys.Fs } fails { SwarmError } {
     std.sys.Fs.make_dir_all(wdir) catch {
-        e => { fail swarm_err("io", "could not create ${wdir}: ${e.path}") }
+        std.sys.IoError { kind, path } => {
+            fail swarm_err(ERR_IO, "could not create ${path}: ${kind.message()}")
+        }
     }
     let f = std.path.PathFlavor.Posix
-    std.sys.write_text(std.path.join_in(f, wdir, "meta.json"), std.json.encode(meta)) catch {
-        e => { fail swarm_err("io", "could not write meta.json: ${e.path}") }
+    std.sys.Fs.write_atomic(std.path.join_in(f, wdir, "meta.json"), std.json.encode(meta)) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err(ERR_IO, "could not write ${path}: ${kind.message()}") }
     }
-    std.sys.write_text(std.path.join_in(f, wdir, "messages.json"), encode_messages_array(messages)) catch {
-        e => { fail swarm_err("io", "could not write messages.json: ${e.path}") }
+    std.sys.Fs.write_atomic(std.path.join_in(f, wdir, "messages.json"), encode_messages_array(messages)) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err(ERR_IO, "could not write ${path}: ${kind.message()}") }
     }
-    std.sys.write_text(std.path.join_in(f, wdir, "provenance.json"), std.json.encode(provenance)) catch {
-        e => { fail swarm_err("io", "could not write provenance.json: ${e.path}") }
+    std.sys.Fs.write_atomic(std.path.join_in(f, wdir, "provenance.json"), std.json.encode(provenance)) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err(ERR_IO, "could not write ${path}: ${kind.message()}") }
     }
-    std.sys.write_text(std.path.join_in(f, wdir, "result.json"), std.json.encode(result)) catch {
-        e => { fail swarm_err("io", "could not write result.json: ${e.path}") }
+    std.sys.Fs.write_atomic(std.path.join_in(f, wdir, "result.json"), std.json.encode(result)) catch {
+        std.sys.IoError { kind, path } => { fail swarm_err(ERR_IO, "could not write ${path}: ${kind.message()}") }
     }
 }
 
-priv fn run_agent_loop(
+priv struct LoopConfig {
+    pub max_turns: u64
+    pub timeout_sec: u64
+    pub max_tokens: u64
+    pub temperature: f64
+    pub max_tokens_budget: u64
+    pub max_wall_sec: u64
+    pub fallback_models: Vec<str>
+    pub progress: bool
+    pub json_events: bool
+    pub start_ns: u64
+}
+
+priv fn format_start_event(json_events: bool, meta: WorkerMeta, active_model: str) -> str {
+    if json_events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "worker_start")
+        w.field_str("run_id", meta.run_id)
+        w.field_str("worker", meta.name)
+        w.field_str("mode", meta.mode)
+        w.field_str("model", active_model)
+        w.end_object()
+        w.finish()
+    } else {
+        "[fw-swarm] ${meta.name} start mode=${meta.mode} model=${active_model}"
+    }
+}
+
+priv fn format_compacted_event(
+    json_events: bool,
     meta: WorkerMeta,
+    turn: u64,
+    before_bytes: u64,
+    after_bytes: u64,
+) -> str {
+    if json_events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "context_compacted")
+        w.field_str("run_id", meta.run_id)
+        w.field_str("worker", meta.name)
+        w.field_u64("turn", turn)
+        w.field_u64("before_bytes", before_bytes)
+        w.field_u64("after_bytes", after_bytes)
+        w.end_object()
+        w.finish()
+    } else {
+        "[fw-swarm] ${meta.name} turn=${turn} compacted ${before_bytes} -> ${after_bytes} bytes"
+    }
+}
+
+priv fn format_failover_event(
+    json_events: bool,
+    meta: WorkerMeta,
+    turn: u64,
+    from_model: str,
+    to_model: str,
+) -> str {
+    if json_events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "model_failover")
+        w.field_str("run_id", meta.run_id)
+        w.field_str("worker", meta.name)
+        w.field_u64("turn", turn)
+        w.field_str("from", from_model)
+        w.field_str("to", to_model)
+        w.end_object()
+        w.finish()
+    } else {
+        "[fw-swarm] ${meta.name} turn=${turn} failover ${from_model} -> ${to_model}"
+    }
+}
+
+priv fn format_turn_event(
+    json_events: bool,
+    meta: WorkerMeta,
+    turn: u64,
+    active_model: str,
+    parsed: ParsedAssistantTurn,
+) -> str {
+    let tool_names: Vec<str> = []
+    for tc in parsed.tool_calls {
+        tool_names.push(tc.name.clone())
+    }
+    if json_events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "turn")
+        w.field_str("run_id", meta.run_id)
+        w.field_str("worker", meta.name)
+        w.field_u64("turn", turn)
+        w.field_str("model", active_model)
+        w.field_str("returned_model", parsed.returned_model)
+        w.field("tools", tool_names)
+        w.field_u64("tokens", parsed.total_tokens)
+        w.field_str("finish_reason", parsed.finish_reason)
+        w.end_object()
+        w.finish()
+    } else {
+        let tools_str = std.text.join(tool_names, ",")
+        "[fw-swarm] ${meta.name} turn=${turn} model=${active_model} tools=[${tools_str}] tokens=${parsed.total_tokens} finish=${parsed.finish_reason}"
+    }
+}
+
+priv fn format_done_event(
+    json_events: bool,
+    meta: WorkerMeta,
+    status: str,
+    turns: u64,
+    total_tokens: u64,
+    duration_ms: u64,
+) -> str {
+    if json_events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "worker_done")
+        w.field_str("run_id", meta.run_id)
+        w.field_str("worker", meta.name)
+        w.field_str("status", status)
+        w.field_u64("turns", turns)
+        w.field_u64("tokens", total_tokens)
+        w.field_u64("duration_ms", duration_ms)
+        w.end_object()
+        w.finish()
+    } else {
+        "[fw-swarm] ${meta.name} ${status} turns=${turns} tokens=${total_tokens} (${duration_ms}ms)"
+    }
+}
+
+priv fn all_read_only_batch(tool_calls: Vec<ParsedToolCall>) -> bool {
+    if tool_calls.len() <= 1u64 {
+        return false
+    }
+    for tc in tool_calls {
+        if !is_read_only_tool(tc.name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_candidates_from(candidates: Vec<str>, chosen: str) -> Vec<str> {
+    let out: Vec<str> = [chosen.clone()]
+    let found = false
+    for c in candidates {
+        if c == chosen {
+            found = true
+            continue
+        }
+        if found {
+            push_unique_str(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn exec_ro_batch_sequential(
+    tool_calls: Vec<ParsedToolCall>,
+    mode: str,
+    workspace: str,
+    state_dir: str,
+) -> Vec<ToolOutcome> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<ToolOutcome> = []
+    for tc in tool_calls {
+        out.push(execute_tool_req(ToolExecRequest {
+            mode: mode.clone(),
+            workspace: workspace.clone(),
+            tool_name: tc.name.clone(),
+            args_json: tc.arguments.clone(),
+            state_dir: state_dir.clone(),
+        }))
+    }
+    out
+}
+
+priv fn exec_ro_batch_parallel(
+    tool_calls: Vec<ParsedToolCall>,
+    mode: str,
+    workspace: str,
+    state_dir: str,
+) -> Vec<ToolOutcome> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let n = tool_calls.len()
+    let par = if n > MAX_PARALLEL_RO_TOOLS { MAX_PARALLEL_RO_TOOLS } else if n == 0u64 { 1u64 } else { n }
+    std.tasks.for_n_bounded<ToolOutcome>(n, par) { idx =>
+        let tc = tool_calls[idx]
+        execute_tool_req(ToolExecRequest {
+            mode: mode.clone(),
+            workspace: workspace.clone(),
+            tool_name: tc.name.clone(),
+            args_json: tc.arguments.clone(),
+            state_dir: state_dir.clone(),
+        })
+    }
+}
+
+priv fn run_agent_loop_core(
+    move meta: WorkerMeta,
     move messages: Vec<str>,
     move provenance: Vec<TurnProvenance>,
     move usage: UsageSummary,
     move observed_models: Vec<str>,
-    max_turns: u64,
-    timeout_sec: u64,
-    start_ms: u64,
+    move warnings: Vec<str>,
+    cfg: LoopConfig,
+    exec_ro: (Vec<ParsedToolCall>, str, str, str) -> Vec<ToolOutcome> from { exec_ro },
+    emit_line: (str) -> () from { emit_line },
 ) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let wdir = worker_dir(meta.state_dir, meta.run_id, meta.name)
-    let eff_max_turns = if max_turns == 0u64 { DEFAULT_MAX_TURNS } else { max_turns }
-    let eff_timeout = if timeout_sec == 0u64 { DEFAULT_TIMEOUT_SEC } else { timeout_sec }
+    let eff_max_turns = if cfg.max_turns == 0u64 { DEFAULT_MAX_TURNS } else { cfg.max_turns }
+    let eff_timeout = if cfg.timeout_sec == 0u64 { DEFAULT_TIMEOUT_SEC } else { cfg.timeout_sec }
+    let eff_max_tokens = if cfg.max_tokens == 0u64 { DEFAULT_MAX_TOKENS } else { cfg.max_tokens }
+    let start_ms = cfg.start_ns / 1000000u64
+    let deadline_ns = if cfg.max_wall_sec > 0u64 {
+        cfg.start_ns + cfg.max_wall_sec * 1000000000u64
+    } else {
+        0u64
+    }
+    let emit_enabled = cfg.progress || cfg.json_events
+
+    // Build tool schemas once per worker loop instead of every turn.
+    let tools_json = tool_schemas_json(meta.mode)
+
+    let active_model = meta.model.clone()
+    let candidates: Vec<str> = [active_model.clone()]
+    for fb in cfg.fallback_models {
+        push_unique_str(mut candidates, fb)
+    }
+
     let turns_done = provenance.len()
     let status = "error"
     let summary = ""
     let err_msg = ""
+    let last_finish_reason = ""
     let model_mismatch = false
 
-    // Check existing provenance for mismatch.
+    // Check existing provenance for mismatch using router/auto-aware models_match.
     for p in provenance {
-        if !p.returned_model.is_empty() && p.returned_model != meta.model {
+        let expected = if p.requested_model.is_empty() { active_model } else { p.requested_model }
+        if !p.returned_model.is_empty() && !models_match(expected, p.returned_model) {
             model_mismatch = true
         }
+    }
+
+    if emit_enabled {
+        emit_line(format_start_event(cfg.json_events, meta, active_model))
     }
 
     loop (step: u64 = 0u64) {
@@ -332,11 +1181,50 @@ priv fn run_agent_loop(
             err_msg = "exceeded max_turns (${eff_max_turns})"
             break
         }
-        let req_body = build_chat_request(meta.model, messages, meta.mode)
-        let resp = call_chat_with_retry(meta.base_url, req_body, eff_timeout, 3u64)
+        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+            status = "error"
+            err_msg = "${ERR_BUDGET}: wall-clock deadline (${cfg.max_wall_sec}s) exceeded"
+            break
+        }
+        if cfg.max_tokens_budget > 0u64 && usage.total_tokens >= cfg.max_tokens_budget {
+            status = "error"
+            err_msg = "${ERR_BUDGET}: total tokens (${usage.total_tokens}) reached budget (${cfg.max_tokens_budget})"
+            break
+        }
+
+        let (compacted, before_b, after_b) = compact_messages_if_needed(mut messages, CONTEXT_COMPACT_THRESHOLD_BYTES)
+        if compacted && emit_enabled {
+            emit_line(format_compacted_event(cfg.json_events, meta, turns_done + 1u64, before_b, after_b))
+        }
+
+        let (chosen_model, resp) = call_chat_with_failover(
+            meta.base_url,
+            candidates,
+            |m| build_chat_request_opts(m, messages, tools_json, eff_max_tokens, cfg.temperature),
+            eff_timeout,
+            3u64,
+            deadline_ns,
+        )
+        if !chosen_model.is_empty() && chosen_model != active_model {
+            let prev_model = active_model.clone()
+            active_model = chosen_model.clone()
+            meta.model = chosen_model.clone()
+            let (_, new_speed) = extract_base_model_and_speed(chosen_model)
+            meta.speed = new_speed
+            candidates = slice_candidates_from(candidates, chosen_model)
+            warnings.push("model failover: ${prev_model} -> ${active_model}")
+            if emit_enabled {
+                emit_line(format_failover_event(cfg.json_events, meta, turns_done + 1u64, prev_model, active_model))
+            }
+        }
+
         if !resp.error.is_empty() {
             status = "error"
-            err_msg = "Fireworks API error: ${resp.error}"
+            if deadline_ns > 0u64 && (resp.error == "request deadline exceeded" || std.sys.Clock.now() >= deadline_ns) {
+                err_msg = "${ERR_BUDGET}: wall-clock deadline (${cfg.max_wall_sec}s) exceeded (${resp.error})"
+            } else {
+                err_msg = "Fireworks API error: ${resp.error}"
+            }
             break
         }
         if resp.status < 200u16 || resp.status >= 300u16 {
@@ -344,36 +1232,68 @@ priv fn run_agent_loop(
             err_msg = "Fireworks API HTTP ${resp.status}: ${truncate_text(resp.body, 512u64)}"
             break
         }
-        let parsed = try { parse_chat_response(resp.body)? } catch {
+
+        let parsed = try { parse_chat_response(resp.body, turns_done + 1u64)? } catch {
             e => {
                 status = "error"
                 err_msg = format_error(e)
                 break
             }
         }
+
         turns_done += 1u64
+        last_finish_reason = parsed.finish_reason.clone()
         let turn_usage = UsageSummary {
             prompt_tokens: parsed.prompt_tokens,
             completion_tokens: parsed.completion_tokens,
             total_tokens: parsed.total_tokens,
         }
         usage = usage_add(usage, turn_usage)
+
         if !parsed.returned_model.is_empty() {
             push_unique_str(mut observed_models, parsed.returned_model)
-            if parsed.returned_model != meta.model {
+            if !models_match(active_model, parsed.returned_model) {
                 model_mismatch = true
             }
         }
+
         provenance.push(TurnProvenance {
             turn: turns_done,
-            requested_model: meta.model.clone(),
+            requested_model: active_model.clone(),
             returned_model: parsed.returned_model.clone(),
             prompt_tokens: parsed.prompt_tokens,
             completion_tokens: parsed.completion_tokens,
             total_tokens: parsed.total_tokens,
             tool_calls: parsed.tool_calls.len(),
             http_status: resp.status,
+            finish_reason: parsed.finish_reason.clone(),
         })
+
+        if emit_enabled {
+            emit_line(format_turn_event(cfg.json_events, meta, turns_done, active_model, parsed))
+        }
+
+        // Guard against output truncation: never mark finish_reason="length" as done.
+        if parsed.finish_reason == "length" {
+            if parsed.tool_calls.is_empty() {
+                messages.push(parsed.message_raw)
+            }
+            status = "error"
+            err_msg = "model output truncated (finish_reason=length); increase max_tokens or split task"
+            break
+        }
+
+        // Enforce per-worker token budget cleanly without leaving unanswered tool calls.
+        if cfg.max_tokens_budget > 0u64 && usage.total_tokens > cfg.max_tokens_budget {
+            if parsed.tool_calls.is_empty() {
+                messages.push(parsed.message_raw)
+            }
+            status = "error"
+            err_msg = "${ERR_BUDGET}: total tokens (${usage.total_tokens}) exceeded budget (${cfg.max_tokens_budget})"
+            break
+        }
+
+        // Append reconstructed assistant message (reasoning_content stripped, call_ids aligned).
         messages.push(parsed.message_raw)
 
         if parsed.tool_calls.is_empty() {
@@ -382,32 +1302,60 @@ priv fn run_agent_loop(
             break
         }
 
-        let finish_seen = false
-        let finish_text = ""
-        for tc in parsed.tool_calls {
-            let outcome = execute_tool(meta.mode, meta.workspace, tc.name, tc.arguments)
-            let call_id = if tc.id.is_empty() { "call_${turns_done}_${tc.name}" } else { tc.id }
-            messages.push(make_tool_message(call_id, outcome.output))
-            if outcome.finished {
-                finish_seen = true
-                finish_text = outcome.finish_summary
+        if all_read_only_batch(parsed.tool_calls) {
+            let outcomes = exec_ro(parsed.tool_calls, meta.mode, meta.workspace, meta.state_dir)
+            let n_tc = parsed.tool_calls.len()
+            loop (i: u64 = 0u64) {
+                if i >= n_tc { break }
+                messages.push(make_tool_message(parsed.tool_calls[i].id, outcomes[i].output))
+                continue(i + 1u64)
             }
-        }
-        if finish_seen {
-            status = "done"
-            summary = finish_text
-            break
+        } else {
+            let finish_seen = false
+            let finish_text = ""
+            for tc in parsed.tool_calls {
+                if finish_seen {
+                    // Preserve protocol validity by answering every remaining tool_call_id.
+                    messages.push(make_tool_message(tc.id, "skipped (finish already called)"))
+                } else {
+                    let outcome = execute_tool_req(ToolExecRequest {
+                        mode: meta.mode.clone(),
+                        workspace: meta.workspace.clone(),
+                        tool_name: tc.name.clone(),
+                        args_json: tc.arguments.clone(),
+                        state_dir: meta.state_dir.clone(),
+                    })
+                    messages.push(make_tool_message(tc.id, outcome.output))
+                    if outcome.finished {
+                        finish_seen = true
+                        finish_text = outcome.finish_summary
+                    }
+                }
+            }
+            if finish_seen {
+                status = "done"
+                summary = finish_text
+                break
+            }
         }
         continue(step + 1u64)
     }
 
     let diff_stat = if meta.mode == "worktree" {
-        git_diff_stat(meta.workspace)
+        let (ds, diff_warns) = git_diff_stat_checked(meta.workspace)
+        for dw in diff_warns {
+            warnings.push(dw.clone())
+        }
+        ds
     } else {
         ""
     }
     let now_ms = std.sys.Clock.now() / 1000000u64
     let duration_ms = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+
+    if emit_enabled {
+        emit_line(format_done_event(cfg.json_events, meta, status, turns_done, usage.total_tokens, duration_ms))
+    }
 
     let result = WorkerResult {
         run_id: meta.run_id.clone(),
@@ -425,11 +1373,209 @@ priv fn run_agent_loop(
         error: err_msg,
         diff_stat,
         duration_ms,
+        finish_reason: last_finish_reason,
+        warnings,
     }
-    persist_worker_state(wdir, meta, messages, provenance, result) catch { _ => () }
+    match try { persist_worker_state(wdir, meta, messages, provenance, result)? } {
+        .Ok(_) => (),
+        .Err(e) => {
+            result.warnings.push("failed to persist worker state: ${format_error(e)}")
+        },
+    }
     result
 }
 
+priv struct InitErrorArgs {
+    pub run_id: str
+    pub name: str
+    pub mode: str
+    pub model: str
+    pub workspace: str
+    pub error: str
+}
+
+priv fn make_init_error_result(args: InitErrorArgs) -> WorkerResult {
+    WorkerResult {
+        run_id: args.run_id.clone(),
+        name: args.name.clone(),
+        status: "error",
+        mode: args.mode.clone(),
+        requested_model: args.model.clone(),
+        observed_models: [],
+        model_mismatch: false,
+        workspace: args.workspace.clone(),
+        branch: "",
+        turns: 0u64,
+        usage: UsageSummary {},
+        summary: "",
+        error: args.error.clone(),
+        diff_stat: "",
+        duration_ms: 0u64,
+    }
+}
+
+priv fn prepare_worker_start(
+    task: TaskSpec,
+    opts: WorkerRunOpts,
+    start_ns: u64,
+) -> Result<(WorkerMeta, Vec<str>, LoopConfig), WorkerResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let model = if !task.model.trim().is_empty() { task.model.trim() } else { opts.default_model.trim() }
+    let norm_mode = try { validate_worker_mode(task.mode)? } catch {
+        e => {
+            return .Err(make_init_error_result(InitErrorArgs {
+                run_id: opts.run_id.clone(),
+                name: task.name.clone(),
+                mode: task.mode.clone(),
+                model: model.clone(),
+                workspace: task.repo.clone(),
+                error: format_error(e),
+            }))
+        }
+    }
+    let eff_max_turns = if task.max_turns > 0u64 {
+        task.max_turns
+    } else if opts.default_max_turns > 0u64 {
+        opts.default_max_turns
+    } else {
+        DEFAULT_MAX_TURNS
+    }
+    let eff_timeout = if task.timeout_sec > 0u64 {
+        task.timeout_sec
+    } else if opts.default_timeout_sec > 0u64 {
+        opts.default_timeout_sec
+    } else {
+        DEFAULT_TIMEOUT_SEC
+    }
+    let eff_max_tokens = if task.max_tokens > 0u64 {
+        task.max_tokens
+    } else if opts.default_max_tokens > 0u64 {
+        opts.default_max_tokens
+    } else {
+        DEFAULT_MAX_TOKENS
+    }
+    let eff_temperature = if task.temperature >= 0.0f64 {
+        task.temperature
+    } else {
+        opts.default_temperature
+    }
+    let eff_base_ref = if !task.base_ref.trim().is_empty() && task.base_ref.trim() != "HEAD" {
+        task.base_ref.trim()
+    } else if !opts.default_base_ref.trim().is_empty() {
+        opts.default_base_ref.trim()
+    } else {
+        "HEAD"
+    }
+    let eff_speed = if !task.speed.trim().is_empty() {
+        task.speed.trim()
+    } else if !opts.default_speed.trim().is_empty() {
+        opts.default_speed.trim()
+    } else {
+        let (_, det_speed) = extract_base_model_and_speed(model)
+        det_speed
+    }
+    let raw_repo = if task.repo.trim().is_empty() { "." } else { task.repo.trim() }
+    let abs_repo = std.path.resolve(raw_repo) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(make_init_error_result(InitErrorArgs {
+                run_id: opts.run_id.clone(),
+                name: task.name.clone(),
+                mode: norm_mode,
+                model,
+                workspace: raw_repo,
+                error: "${ERR_IO}: could not resolve repo ${path}: ${kind.message()}",
+            }))
+        }
+    }
+    let eff_state = if opts.state_dir.trim().is_empty() { DEFAULT_STATE_DIR.clone() } else { opts.state_dir.trim() }
+    let norm_url = normalize_base_url(opts.base_url)
+
+    let workspace = abs_repo.clone()
+    let branch = ""
+    if norm_mode == "worktree" {
+        let wt = try {
+            create_worktree_req(WorktreeRequest {
+                repo: abs_repo.clone(),
+                run_id: opts.run_id.clone(),
+                worker_name: task.name.clone(),
+                state_dir: eff_state.clone(),
+                base_ref: eff_base_ref.clone(),
+            })?
+        } catch {
+            e => {
+                return .Err(make_init_error_result(InitErrorArgs {
+                    run_id: opts.run_id.clone(),
+                    name: task.name.clone(),
+                    mode: norm_mode,
+                    model,
+                    workspace: abs_repo,
+                    error: format_error(e),
+                }))
+            }
+        }
+        workspace = wt.0
+        branch = wt.1
+    }
+
+    let meta = WorkerMeta {
+        run_id: opts.run_id.clone(),
+        name: task.name.clone(),
+        repo: abs_repo,
+        workspace,
+        branch,
+        mode: norm_mode.clone(),
+        model,
+        speed: eff_speed,
+        base_url: norm_url,
+        state_dir: eff_state,
+        created_at_ns: std.sys.Clock.wall().ns,
+        max_turns: eff_max_turns,
+        timeout_sec: eff_timeout,
+        base_ref: eff_base_ref,
+    }
+    let messages: Vec<str> = [
+        make_role_message("system", system_prompt_for_mode(norm_mode)),
+        make_role_message("user", task.brief),
+    ]
+    let cfg = LoopConfig {
+        max_turns: eff_max_turns,
+        timeout_sec: eff_timeout,
+        max_tokens: eff_max_tokens,
+        temperature: eff_temperature,
+        max_tokens_budget: opts.max_tokens_budget,
+        max_wall_sec: opts.max_wall_sec,
+        fallback_models: opts.fallback_models.clone(),
+        progress: opts.progress,
+        json_events: opts.json_events,
+        start_ns,
+    }
+    .Ok((meta, messages, cfg))
+}
+
+pub fn run_worker_opts(
+    task: TaskSpec,
+    opts: WorkerRunOpts,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let start_ns = std.sys.Clock.now()
+    match prepare_worker_start(task, opts, start_ns) {
+        .Err(err_res) => err_res,
+        .Ok((meta, messages, cfg)) => {
+            run_agent_loop_core(
+                move meta,
+                move messages,
+                [],
+                UsageSummary {},
+                [],
+                [],
+                cfg,
+                |tcs, mode, ws, sdir| exec_ro_batch_parallel(tcs, mode, ws, sdir),
+                |line| std.sys.Stdio.eprintln(line),
+            )
+        },
+    }
+}
+
+/// Compatibility wrapper preserving legacy `run_worker` signature & effect set
+/// until Wave 3 migrates `swarm.blood` and `main.blood` to `run_worker_opts`.
 pub fn run_worker(
     run_id: str,
     task: TaskSpec,
@@ -439,106 +1585,143 @@ pub fn run_worker(
     default_timeout_sec: u64,
     state_dir: str,
 ) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let start_ms = std.sys.Clock.now() / 1000000u64
-    let norm_mode = if task.mode == "worktree" { "worktree" } else { "read-only" }
-    let model = if !task.model.trim().is_empty() { task.model.trim() } else { default_model }
-    let eff_max_turns = if task.max_turns > 0u64 { task.max_turns } else { default_max_turns }
-    let eff_timeout = if task.timeout_sec > 0u64 { task.timeout_sec } else { default_timeout_sec }
-    let repo = if task.repo.trim().is_empty() { "." } else { task.repo.trim() }
-    let norm_repo = std.path.normalize(repo)
-    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
-    let norm_url = normalize_base_url(base_url)
-
-    let workspace = norm_repo.clone()
-    let branch = ""
-    if norm_mode == "worktree" {
-        let wt = try { create_worktree(norm_repo, run_id, task.name, eff_state)? } catch {
-            e => {
-                let err_res = WorkerResult {
-                    run_id: run_id.clone(),
-                    name: task.name.clone(),
-                    status: "error",
-                    mode: norm_mode,
-                    requested_model: model,
-                    observed_models: [],
-                    model_mismatch: false,
-                    workspace: norm_repo,
-                    branch: "",
-                    turns: 0u64,
-                    usage: UsageSummary {},
-                    summary: "",
-                    error: format_error(e),
-                    diff_stat: "",
-                    duration_ms: 0u64,
-                }
-                return err_res
-            }
-        }
-        workspace = wt.0
-        branch = wt.1
-    }
-
-    let meta = WorkerMeta {
+    let start_ns = std.sys.Clock.now()
+    let opts = WorkerRunOpts {
         run_id: run_id.clone(),
-        name: task.name.clone(),
-        repo: norm_repo,
-        workspace,
-        branch,
-        mode: norm_mode.clone(),
-        model,
-        base_url: norm_url,
-        state_dir: eff_state,
-        created_at_ns: std.sys.Clock.wall().ns,
+        base_url: base_url.clone(),
+        default_model: default_model.clone(),
+        default_max_turns,
+        default_timeout_sec,
+        state_dir: state_dir.clone(),
     }
-    let messages: Vec<str> = []
-    messages.push(make_role_message("system", system_prompt_for_mode(norm_mode)))
-    messages.push(make_role_message("user", task.brief))
-    run_agent_loop(
-        meta,
-        move messages,
-        [],
-        UsageSummary {},
-        [],
-        eff_max_turns,
-        eff_timeout,
-        start_ms,
-    )
+    match prepare_worker_start(task, opts, start_ns) {
+        .Err(err_res) => err_res,
+        .Ok((meta, messages, cfg)) => {
+            run_agent_loop_core(
+                move meta,
+                move messages,
+                [],
+                UsageSummary {},
+                [],
+                [],
+                cfg,
+                |tcs, mode, ws, sdir| exec_ro_batch_sequential(tcs, mode, ws, sdir),
+                |_line| (),
+            )
+        },
+    }
 }
 
-pub fn steer_worker(
-    run_id: str,
-    worker_name: str,
-    message: str,
-    max_turns: u64,
-    timeout_sec: u64,
-    state_dir: str,
-    base_url_override: str,
-) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SwarmError } {
-    let start_ms = std.sys.Clock.now() / 1000000u64
-    let eff_state = if state_dir.trim().is_empty() { DEFAULT_STATE_DIR } else { state_dir.trim() }
-    let wdir = worker_dir(eff_state, run_id, worker_name)
+priv struct PreparedSteer {
+    pub meta: WorkerMeta
+    pub messages: Vec<str>
+    pub provenance: Vec<TurnProvenance>
+    pub usage: UsageSummary
+    pub observed: Vec<str>
+    pub warnings: Vec<str>
+    pub cfg: LoopConfig
+}
+
+priv fn prepare_steer(
+    opts: SteerOpts,
+    start_ns: u64,
+) -> PreparedSteer needs { FireworksApi, std.sys.Fs, std.sys.Clock } fails { SwarmError } {
+    let eff_state = if opts.state_dir.trim().is_empty() { DEFAULT_STATE_DIR.clone() } else { opts.state_dir.trim() }
+    let wdir = worker_dir(eff_state, opts.run_id, opts.worker_name)
     let f = std.path.PathFlavor.Posix
 
     let meta_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "meta.json")) catch {
-        std.sys.IoError { kind, path } => { fail swarm_err("not_found", "could not read ${path}: ${kind.message()}") }
-        std.Malformed { .. } => { fail swarm_err("bad_json", "invalid UTF-8 in meta.json in ${wdir}") }
+        std.sys.IoError { kind, path } => { fail swarm_err(ERR_NOT_FOUND, "could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { fail swarm_err(ERR_BAD_JSON, "invalid UTF-8 in meta.json in ${wdir}") }
     }
     let meta = std.json.decode<WorkerMeta>(meta_text) catch {
-        e => { fail swarm_err("bad_json", "invalid meta.json: ${e.format()}") }
+        e => { fail swarm_err(ERR_BAD_JSON, "invalid meta.json: ${e.format()}") }
     }
-    if !base_url_override.trim().is_empty() {
-        meta.base_url = normalize_base_url(base_url_override)
+    if !opts.base_url_override.trim().is_empty() {
+        meta.base_url = normalize_base_url(opts.base_url_override)
     }
+
+    // Validate worktree workspace still exists on disk before steering.
+    if meta.mode == "worktree" {
+        let ws_exists = std.sys.Fs.exists(meta.workspace) catch {
+            std.sys.IoError { kind, path } => {
+                fail swarm_err(ERR_IO, "could not check worktree workspace ${path}: ${kind.message()}")
+            }
+        }
+        if !ws_exists {
+            fail swarm_err(ERR_NOT_FOUND, "worktree workspace no longer exists: ${meta.workspace}")
+        }
+    }
+
+    let eff_max_turns = if opts.max_turns > 0u64 {
+        opts.max_turns
+    } else if meta.max_turns > 0u64 {
+        meta.max_turns
+    } else {
+        DEFAULT_MAX_TURNS
+    }
+    let eff_timeout = if opts.timeout_sec > 0u64 {
+        opts.timeout_sec
+    } else if meta.timeout_sec > 0u64 {
+        meta.timeout_sec
+    } else {
+        DEFAULT_TIMEOUT_SEC
+    }
+    meta.max_turns = eff_max_turns
+    meta.timeout_sec = eff_timeout
+
+    let fallback_models: Vec<str> = []
+    let model_ov = opts.model_override.trim()
+    let speed_ov = opts.speed_override.trim()
+    if !model_ov.is_empty() && !speed_ov.is_empty() {
+        let models_json = fetch_models_cached(meta.base_url, eff_state, eff_timeout, 60u64)?
+        let resolved = resolve_model_with_speed(models_json, model_ov, speed_ov)?
+        meta.model = resolved.model
+        meta.speed = resolved.speed
+        fallback_models = resolved.candidates
+    } else if !speed_ov.is_empty() {
+        let models_json = fetch_models_cached(meta.base_url, eff_state, eff_timeout, 60u64)?
+        let resolved = switch_model_speed(models_json, meta.model, speed_ov)?
+        meta.model = resolved.model
+        meta.speed = resolved.speed
+        fallback_models = resolved.candidates
+    } else if !model_ov.is_empty() {
+        let models_json = fetch_models_cached(meta.base_url, eff_state, eff_timeout, 60u64)?
+        let resolved = resolve_model_with_speed(models_json, model_ov, "")?
+        meta.model = resolved.model
+        meta.speed = resolved.speed
+        fallback_models = resolved.candidates
+    }
+
     let msgs_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "messages.json")) catch {
-        std.sys.IoError { kind, path } => { fail swarm_err("not_found", "could not read ${path}: ${kind.message()}") }
-        std.Malformed { .. } => { fail swarm_err("bad_json", "invalid UTF-8 in messages.json") }
+        std.sys.IoError { kind, path } => { fail swarm_err(ERR_NOT_FOUND, "could not read ${path}: ${kind.message()}") }
+        std.Malformed { .. } => { fail swarm_err(ERR_BAD_JSON, "invalid UTF-8 in messages.json") }
     }
     let messages = decode_messages_array(msgs_text)?
 
-    let prov_text = std.sys.Fs.read_text(std.path.join_in(f, wdir, "provenance.json")) catch {
-        _ => "[]"
+    let warnings: Vec<str> = []
+    let provenance: Vec<TurnProvenance> = []
+    let prov_path = std.path.join_in(f, wdir, "provenance.json")
+    let prov_read: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(prov_path)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("could not read provenance.json (${path}: ${kind.message()}); resetting turn provenance")
+        std.Malformed { at } => .Err("invalid UTF-8 in provenance.json at byte ${at}; resetting turn provenance")
     }
-    let provenance = std.json.decode<Vec<TurnProvenance>>(prov_text) catch { _ => [] }
+    match prov_read {
+        .Ok(prov_text) => {
+            match try { std.json.decode<Vec<TurnProvenance>>(prov_text)? } {
+                .Ok(ps) => { provenance = ps },
+                .Err(e) => {
+                    warnings.push("corrupt provenance.json (${e.format()}); resetting turn provenance")
+                },
+            }
+        },
+        .Err(warn_msg) => {
+            warnings.push(warn_msg)
+        },
+    }
+
     let usage = UsageSummary {}
     let observed: Vec<str> = []
     for p in provenance {
@@ -549,6 +1732,85 @@ pub fn steer_worker(
         })
         push_unique_str(mut observed, p.returned_model)
     }
-    messages.push(make_role_message("user", message))
-    run_agent_loop(meta, move messages, move provenance, move usage, move observed, max_turns, timeout_sec, start_ms)
+
+    match repair_dangling_tool_calls(mut messages) {
+        .Some(repair_warn) => { warnings.push(repair_warn) },
+        .None => (),
+    }
+
+    messages.push(make_role_message("user", opts.message))
+    let cfg = LoopConfig {
+        max_turns: eff_max_turns,
+        timeout_sec: eff_timeout,
+        max_tokens: DEFAULT_MAX_TOKENS,
+        temperature: -1.0f64,
+        max_tokens_budget: 0u64,
+        max_wall_sec: 0u64,
+        fallback_models,
+        progress: opts.progress,
+        json_events: opts.json_events,
+        start_ns,
+    }
+    PreparedSteer {
+        meta,
+        messages,
+        provenance,
+        usage,
+        observed,
+        warnings,
+        cfg,
+    }
+}
+
+pub fn steer_worker_opts(
+    opts: SteerOpts,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { SwarmError } {
+    let start_ns = std.sys.Clock.now()
+    let prep = prepare_steer(opts, start_ns)?
+    run_agent_loop_core(
+        move prep.meta,
+        move prep.messages,
+        move prep.provenance,
+        move prep.usage,
+        move prep.observed,
+        move prep.warnings,
+        prep.cfg,
+        |tcs, mode, ws, sdir| exec_ro_batch_parallel(tcs, mode, ws, sdir),
+        |line| std.sys.Stdio.eprintln(line),
+    )
+}
+
+/// Compatibility wrapper preserving legacy `steer_worker` signature & effect set
+/// until Wave 3 migrates `main.blood` to `steer_worker_opts`.
+pub fn steer_worker(
+    run_id: str,
+    worker_name: str,
+    message: str,
+    max_turns: u64,
+    timeout_sec: u64,
+    state_dir: str,
+    base_url_override: str,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SwarmError } {
+    let start_ns = std.sys.Clock.now()
+    let opts = SteerOpts {
+        run_id: run_id.clone(),
+        worker_name: worker_name.clone(),
+        message: message.clone(),
+        max_turns,
+        timeout_sec,
+        state_dir: state_dir.clone(),
+        base_url_override: base_url_override.clone(),
+    }
+    let prep = prepare_steer(opts, start_ns)?
+    run_agent_loop_core(
+        move prep.meta,
+        move prep.messages,
+        move prep.provenance,
+        move prep.usage,
+        move prep.observed,
+        move prep.warnings,
+        prep.cfg,
+        |tcs, mode, ws, sdir| exec_ro_batch_sequential(tcs, mode, ws, sdir),
+        |_line| (),
+    )
 }
