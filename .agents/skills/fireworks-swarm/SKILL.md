@@ -1,21 +1,21 @@
 ---
 name: fireworks-swarm
-description: Orchestrates parallel Fireworks AI workers across all Fireworks models and speed/router tiers using the Blood-compiled `fw-swarm` CLI inside Antigravity Remote Agents (with Gemini Neon as coordinator and verifier). Use when asked to fan out tasks, run a Fireworks/DeepSeek/Kimi/GLM/Qwen/MiniMax swarm, run parallel read-only investigations or isolated git-worktree edits, switch model speeds/routers, or do cross-model verification.
+description: Orchestrates parallel Fireworks AI workers across all Fireworks models and speed/router tiers using the Blood-compiled `fw-swarm` CLI (with the host coding agent as coordinator and verifier). Use when asked to fan out tasks, run a Fireworks/DeepSeek/Kimi/GLM/Qwen/MiniMax swarm, run parallel read-only investigations or isolated git-worktree edits, switch model speeds/routers, or do cross-model verification.
 ---
 
 # Fireworks Multi-Model Swarm (`fw-swarm`)
 
-Use **Gemini Neon** as the **Coordinator and Verifier** and delegate parallel investigation, implementation, or independent verification slices to **any Fireworks AI model and speed tier** via `fw-swarm`.
+Use the **host coding agent** (e.g., Gemini Neon in Antigravity or Amp) as the **Coordinator and Verifier** and delegate parallel investigation, implementation, or independent verification slices to **any Fireworks AI model and speed tier** via `fw-swarm`.
 
 ## When to Use (and Skip) `fw-swarm`
 
-- **Skip `fw-swarm`** for 1–2 quick file reads, lookups, or tiny edits — Neon alone is faster with zero orchestration overhead.
+- **Skip `fw-swarm`** for 1–2 quick file reads, lookups, or tiny edits — the host agent alone is faster with zero orchestration overhead.
 - **Use `fw-swarm`** for:
   - **3+ parallel read-only investigations/audits** across modules or questions,
   - **Non-overlapping multi-module edits** using isolated `git worktree` branches,
   - **Parallel test generation** or doc audits,
-  - **Independent cross-model verification** (e.g., DeepSeek writes, Kimi/GLM or Neon verifies).
-- **Relation to `/swarm`:** Use `fw-swarm` directly for fast, low-cost Fireworks fan-out under Neon verification. Combine it with Antigravity `/swarm` when you also want multiple persistent Neon specialists collaborating on a shared message board.
+  - **Independent cross-model verification** (e.g., DeepSeek writes, Kimi/GLM or the host agent verifies).
+- **Relation to `/swarm`:** Use `fw-swarm` directly for fast, low-cost Fireworks fan-out under host-agent verification. In Antigravity, combine it with `/swarm` when you also want multiple persistent specialists collaborating on a shared message board.
 
 ## Model & Speed Routing Playbook
 
@@ -34,9 +34,11 @@ Every model and speed/router tier exposed by Fireworks `/models` works (`standar
 
 ## Auth & Security Model
 
-- `FIREWORKS_API_KEY` lives in **Settings > Environments > Network Secrets** for host `api.fireworks.ai` (Bearer token injection or proxy-swapped stand-in env var).
+- **Antigravity Remote Agents:** `FIREWORKS_API_KEY` lives in **Settings > Environments > Network Secrets** for host `api.fireworks.ai` (keyless proxy injection or proxy-swapped stand-in env var).
+- **Amp (ampcode.com Orbs & Runners):** `FIREWORKS_API_KEY` lives in **Personal Settings > Secrets & Env Vars** (or project/workspace secrets).
+- **Local CLI / shell:** `export FIREWORKS_API_KEY=...` in your shell environment.
 - **Never** ask for, print, echo, or log `FIREWORKS_API_KEY`.
-- `fw-swarm` pipes JSON request bodies over `stdin` (`--data-binary @-`) and passes auth via a `0600` temp `-K` config file (never on `argv`). When `FIREWORKS_API_KEY` is unset, it omits `Authorization` so the egress proxy injects it cleanly.
+- `fw-swarm` pipes JSON request bodies over `stdin` (`--data-binary @-`) and passes auth via a `0600` temp `-K` config file (never on `argv`). When `FIREWORKS_API_KEY` is unset, it omits `Authorization` so an egress proxy can inject it cleanly.
 - File tools strictly confine relative/absolute paths and symlinks (including intermediate dangling symlinks via `lstat`) to the workspace root, so relative `"repo": "."` works safely.
 
 ## Pre-Flight & Cross-Repo Bootstrap
@@ -45,21 +47,21 @@ Every model and speed/router tier exposed by Fireworks `/models` works (`standar
    ```bash
    fw-swarm --version   # check PATH or $HOME/.local/bin/fw-swarm
    ```
-   If `fw-swarm` is missing in another project's VM, install via the public `install.sh` (uses the SHA256-verified prebuilt release binary once published, ~1s, and automatically falls back to building from the public repo otherwise):
+   If `fw-swarm` is missing in a fresh VM/Orb/machine, install via the public `install.sh` (downloads the SHA256-verified prebuilt release binary for `linux-x86_64`, `linux-arm64`, or `macos-arm64` in ~1s, and falls back to building from source if needed):
    ```bash
    curl -fsSL https://raw.githubusercontent.com/jhenderson00/fw-swarm/main/install.sh | bash
    export PATH="$HOME/.local/bin:$PATH"
    ```
    - Supports `FW_SWARM_VERSION=v0.2.1` and `FW_SWARM_INSTALL_DIR=...`.
-   - If outbound GitHub downloads are blocked by an environment's host allowlist, allow `raw.githubusercontent.com`, `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`, or preinstall using that command in the Environment setup script.
+   - If outbound GitHub downloads are blocked by an environment's host allowlist, allow `raw.githubusercontent.com`, `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`, or preinstall using that command in Antigravity's Environment setup script or Amp's Pre-setup Script / `.agents/setup`.
 2. **Verify proxy/auth reachability (3 parallel probes):**
    ```bash
    fw-swarm check-proxy
    ```
    - Exits `0` whenever `unauth_ok || auth_ok`.
    - When `FIREWORKS_API_KEY` is **unset** (keyless egress injection), expect `unauth_ok: true` (HTTP `200`).
-   - When Remote Agents exports a proxy-swapped stand-in `FIREWORKS_API_KEY`, expect `auth_ok: true` (HTTP `200`) and keep it set.
-   - If exit code is non-zero, stop and ask the user to verify the Network Secret for `api.fireworks.ai` in **Settings > Environments**.
+   - When `FIREWORKS_API_KEY` is set (either directly in the shell / Amp Orb or as a proxy-swapped stand-in in Antigravity Remote Agents), expect `auth_ok: true` (HTTP `200`) and keep it set.
+   - If exit code is non-zero, stop and ask the user to verify `FIREWORKS_API_KEY` (Antigravity: **Settings > Environments > Network Secrets** for `api.fireworks.ai`; Amp: **Personal Settings > Secrets & Env Vars**; local: shell `FIREWORKS_API_KEY`).
 3. **Discover live models & speeds (as needed):**
    ```bash
    fw-swarm models --tools-only
