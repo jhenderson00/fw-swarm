@@ -68,6 +68,12 @@ pub fn tool_schemas_json(mode: str) -> str {
     b.to_str() ?? "[]"
 }
 
+/// Returns an OpenAI Chat Completions `tools` JSON array containing ONLY the `finish` tool.
+/// Used on graceful wrap-up turns so workers summarize findings instead of invoking workspace tools.
+pub fn finish_only_tools_json() -> str {
+    "[{\"type\":\"function\",\"function\":{\"name\":\"finish\",\"description\":\"Complete the task and return a concise summary with evidence.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\",\"description\":\"Concise final summary and evidence.\"}},\"required\":[\"summary\"]}}}]"
+}
+
 priv fn is_confined_posix(canon_root: str, candidate: str) -> bool {
     let flavor = std.path.PathFlavor.Posix
     candidate == canon_root || std.path.is_under_in(flavor, candidate, canon_root)

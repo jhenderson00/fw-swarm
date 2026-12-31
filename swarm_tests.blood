@@ -27,6 +27,10 @@ priv layer SwarmMockApi(move state: std.sync.Shared<std.sync.Mutex<SwarmMockStat
             "EDIT_DISJOINT"
         } else if body_json.contains("HIGH_TOKEN_WORK") {
             "HIGH_TOKEN_WORK"
+        } else if body_json.contains("POOL_WRAP_WORKER") {
+            "POOL_WRAP_WORKER"
+        } else if body_json.contains("LIGHT_TOKEN_WORK") {
+            "LIGHT_TOKEN_WORK"
         } else {
             req_model.clone()
         }
@@ -55,8 +59,16 @@ priv layer SwarmMockApi(move state: std.sync.Shared<std.sync.Mutex<SwarmMockStat
             } else {
                 "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"ed2\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"wrote disjoint.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}"
             }
+        } else if body_json.contains("POOL_WRAP_WORKER") {
+            if step == 1u64 {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"pw1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":200,\"total_tokens\":600}}"
+            } else {
+                "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"pw2\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"pool wrapped\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10,\"total_tokens\":40}}"
+            }
         } else if body_json.contains("HIGH_TOKEN_WORK") {
             "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"heavy work done\"}}],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":200,\"total_tokens\":600}}"
+        } else if body_json.contains("LIGHT_TOKEN_WORK") {
+            "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"light work done\"}}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20,\"total_tokens\":80}}"
         } else {
             "{\"model\":${std.json.encode(req_model)},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"completed with ${req_model}\"}}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20,\"total_tokens\":80}}"
         }
@@ -337,7 +349,7 @@ test "run_swarm enforces max_total_tokens budget warning and detects cross-worke
         assert joined_conflicts.contains("worker-b")
         assert !joined_conflicts.contains("disjoint.txt")
 
-        // 2. Budget warning when aggregate tokens exceed max_total_tokens
+        // 2. Budget warning when aggregate tokens exceed max_total_tokens (finished turn still preserved)
         let bud_spec = SwarmSpec {
             run_id: "budget-run",
             state_dir: state_dir.clone(),
@@ -353,13 +365,143 @@ test "run_swarm enforces max_total_tokens budget warning and detects cross-worke
             ],
         }
         let bud_sum = run_swarm(bud_spec, SwarmOverrides {})?
-        assert bud_sum.failed == 1u64
-        assert bud_sum.workers[0].error.contains(ERR_BUDGET)
+        assert bud_sum.succeeded == 1u64
+        assert bud_sum.failed == 0u64
+        assert bud_sum.workers[0].status == "done"
         assert !bud_sum.warnings.is_empty()
         assert bud_sum.warnings[0].contains("max_total_tokens")
 
         // Clean up worktrees from conf-run
         let _cleaned = cleanup_run(state_dir, "conf-run", "")?
+    }
+}
+
+test "run_swarm uses shared token pool without 1/N split, triggers graceful wrap-up, and honors max_tokens_per_task" {
+    let st = std.sync.Shared.new_mutex(SwarmMockState {
+        models_body: swarm_test_catalog(),
+        list_models_calls: 0u64,
+        requested_models: [],
+        worker_steps: Map.new<str, u64>(),
+    })
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SwarmMockApi(move st_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-pool-")?
+        defer dir.close_quiet()
+        let repo = dir.join("repo")?
+        let state_dir = dir.join("state")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join_in(std.path.PathFlavor.Posix, repo, "a.txt"), "hello\n")?
+
+        // 1. No rigid 1/N split: 3 workers with max_total_tokens=1000 (1000/3 = 333).
+        //    heavy uses 600 (> 333), two light workers use 80 each (total 760 <= 1000).
+        let nosplit_spec = SwarmSpec {
+            run_id: "pool-nosplit",
+            state_dir: state_dir.clone(),
+            max_parallel: 3u64,
+            budget: SwarmBudget { max_total_tokens: 1000u64, max_tokens_per_task: 0u64 },
+            tasks: [
+                TaskSpec {
+                    name: "light-a",
+                    brief: "LIGHT_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "light-b",
+                    brief: "LIGHT_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "heavy",
+                    brief: "HIGH_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let nosplit_sum = run_swarm(nosplit_spec, SwarmOverrides {})?
+        assert nosplit_sum.succeeded == 3u64
+        assert nosplit_sum.failed == 0u64
+        assert nosplit_sum.warnings.is_empty()
+        for w in nosplit_sum.workers {
+            assert w.status == "done"
+            assert w.warnings.is_empty()
+        }
+
+        // 2. Shared run pool exhaustion triggers graceful wrap-up and aggregate warning.
+        //    Run sequentially (max_parallel=1) so light-c finishes (80) before pool-w crosses 500 on turn 1 (600) and wraps up on turn 2.
+        let wrap_spec = SwarmSpec {
+            run_id: "pool-wrap",
+            state_dir: state_dir.clone(),
+            max_parallel: 1u64,
+            budget: SwarmBudget { max_total_tokens: 500u64 },
+            tasks: [
+                TaskSpec {
+                    name: "light-c",
+                    brief: "LIGHT_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+                TaskSpec {
+                    name: "pool-w",
+                    brief: "POOL_WRAP_WORKER",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let wrap_sum = run_swarm(wrap_spec, SwarmOverrides {})?
+        assert wrap_sum.succeeded == 2u64
+        assert wrap_sum.failed == 0u64
+        assert std.text.join(wrap_sum.warnings, "\n").contains("max_total_tokens")
+        let pw_warns = std.text.join(wrap_sum.workers[1].warnings, "\n")
+        assert pw_warns.contains("graceful wrap-up")
+        assert pw_warns.contains(ERR_BUDGET)
+        assert wrap_sum.workers[1].summary == "pool wrapped"
+
+        // 3. Explicit max_tokens_per_task via SwarmBudget and SwarmOverrides works independently of max_total_tokens.
+        let task_bud_spec = SwarmSpec {
+            run_id: "per-task-spec",
+            state_dir: state_dir.clone(),
+            budget: SwarmBudget { max_tokens_per_task: 500u64 },
+            tasks: [
+                TaskSpec {
+                    name: "heavy-spec",
+                    brief: "HIGH_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let task_bud_sum = run_swarm(task_bud_spec, SwarmOverrides {})?
+        assert task_bud_sum.succeeded == 1u64
+        assert std.text.join(task_bud_sum.workers[0].warnings, "\n").contains(ERR_BUDGET)
+
+        let task_ov_spec = SwarmSpec {
+            run_id: "per-task-ov",
+            state_dir: state_dir.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "heavy-ov",
+                    brief: "HIGH_TOKEN_WORK",
+                    repo: repo.clone(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        let task_ov_sum = run_swarm(task_ov_spec, SwarmOverrides { max_tokens_per_task: 500u64 })?
+        assert task_ov_sum.succeeded == 1u64
+        assert std.text.join(task_ov_sum.workers[0].warnings, "\n").contains(ERR_BUDGET)
     }
 }
 

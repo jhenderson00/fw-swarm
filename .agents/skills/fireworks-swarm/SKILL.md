@@ -50,7 +50,7 @@ Every model and speed/router tier exposed by Fireworks `/models` works (`standar
    curl -fsSL https://raw.githubusercontent.com/jhenderson00/fw-swarm/main/install.sh | bash
    export PATH="$HOME/.local/bin:$PATH"
    ```
-   - Supports `FW_SWARM_VERSION=v0.2.0` and `FW_SWARM_INSTALL_DIR=...`.
+   - Supports `FW_SWARM_VERSION=v0.2.1` and `FW_SWARM_INSTALL_DIR=...`.
    - If outbound GitHub downloads are blocked by an environment's host allowlist, allow `raw.githubusercontent.com`, `github.com`, `release-assets.githubusercontent.com`, and `objects.githubusercontent.com`, or preinstall using that command in the Environment setup script.
 2. **Verify proxy/auth reachability (3 parallel probes):**
    ```bash
@@ -74,7 +74,8 @@ Every model and speed/router tier exposed by Fireworks `/models` works (`standar
 - **`mode: "read-only"`** (recon, audits, cross-checks): `read_file` (1-based line numbers + EOF/continuation hints), `list_files`, `glob`, `grep`, `finish`; executes consecutive read-only tool calls in parallel batches and blocks writes/shell.
 - **`mode: "worktree"`** (code edits): isolated `git worktree` + branch `fw-swarm/<run_id>/<worker_name>` anchored at `--base-ref` (default `HEAD`); adds `write_file`, `edit_file` (atomic, unique-match by default or `replace_all: true`), `multi_edit` (atomic validated batch), and `run_bash`.
 - `reasoning_content` is stripped before persistence/replay to avoid quadratic multi-turn prompt bloat.
-- **Write self-contained briefs:** Include owned files, forbidden files, exact verification commands, and concrete evidence required for `finish`. Always pass `--progress` (or `--json-events` on `stderr`) and set a `budget` (`max_total_tokens`, `max_wall_sec`).
+- **Write self-contained briefs:** Include owned files, forbidden files, exact verification commands, and concrete evidence required for `finish`. Tell workers to prefer scoped `glob`/`grep` (`files_with_matches`) and windowed `read_file` (`start_line`/`end_line`) on large files. Always pass `--progress` (or `--json-events` on `stderr`).
+- **Token budgets (unlimited by default):** Rely on `max_turns` (default `16`) and `max_wall_sec` (e.g. `300`) by default and leave `max_total_tokens` / `max_tokens_per_task` unset (`0` = unlimited) for normal runs. Only set a high `max_total_tokens` (e.g. `1000000+`, shared dynamically across all workers—never split `1/N`) or `--max-tokens-per-task` as an explicit runaway-cost ceiling. When a worker hits `max_turns` or a token limit, it automatically performs one graceful `finish`-only wrap-up turn so findings aren't lost.
 
 Write a JSON spec (for example `${FW_SWARM_STATE_DIR:-.fw-swarm}/spec.json`):
 
@@ -85,7 +86,6 @@ Write a JSON spec (for example `${FW_SWARM_STATE_DIR:-.fw-swarm}/spec.json`):
   "max_turns": 16,
   "timeout_sec": 120,
   "budget": {
-    "max_total_tokens": 250000,
     "max_wall_sec": 300
   },
   "tasks": [
@@ -123,7 +123,7 @@ fw-swarm spawn --name investigator --mode read-only --repo . --model deepseek-fl
 ```
 
 Useful overrides:
-- `run`: `--model`, `--speed`, `--fallback-standard`, `--max-parallel`, `--max-turns`, `--timeout-sec`, `--max-total-tokens`, `--max-wall-sec`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
+- `run`: `--model`, `--speed`, `--fallback-standard`, `--max-parallel`, `--max-turns`, `--timeout-sec`, `--max-total-tokens`, `--max-tokens-per-task`, `--max-wall-sec`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
 - `spawn`: `--run-id`, `--base-ref`, `--fallback-standard`, `--max-turns`, `--timeout-sec`, `--max-tokens`, `--temperature`, `--state-dir`, `--base-url`, `--progress`, `--json-events`.
 
 ## Verify, Steer, Apply, and Cleanup

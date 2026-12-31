@@ -11,7 +11,7 @@ priv fn usage_text() -> str {
       fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]
       fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]
       fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--fallback-standard] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
-      fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+      fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-tokens-per-task N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
       fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--fallback-standard] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
       fw-swarm status --run RUN_ID [--state-dir DIR]
       fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]
@@ -32,7 +32,7 @@ priv fn subcommand_usage(sub: str) -> str {
         "models" => "Usage: fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]",
         "resolve-model" => "Usage: fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]",
         "spawn" => "Usage: fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--fallback-standard] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
-        "run" => "Usage: fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
+        "run" => "Usage: fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-tokens-per-task N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
         "steer" => "Usage: fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--fallback-standard] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]",
         "status" => "Usage: fw-swarm status --run RUN_ID [--state-dir DIR]",
         "diff" => "Usage: fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]",
@@ -429,6 +429,7 @@ priv fn parse_run_args(args: [str]) -> Option<RunCmdArgs> fails { SwarmError } {
             "--max-turns" => { out.overrides.max_turns = next_u64_flag(args, mut i, "--max-turns")? },
             "--timeout-sec" => { out.overrides.timeout_sec = next_u64_flag(args, mut i, "--timeout-sec")? },
             "--max-total-tokens" => { out.overrides.max_total_tokens = next_u64_flag(args, mut i, "--max-total-tokens")? },
+            "--max-tokens-per-task" => { out.overrides.max_tokens_per_task = next_u64_flag(args, mut i, "--max-tokens-per-task")? },
             "--max-wall-sec" => { out.overrides.max_wall_sec = next_u64_flag(args, mut i, "--max-wall-sec")? },
             "--progress" => { out.overrides.progress = true; i += 1u64 },
             "--json-events" => { out.overrides.json_events = true; i += 1u64 },

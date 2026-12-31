@@ -11,6 +11,7 @@ pub struct SwarmOverrides {
     pub progress: bool = false
     pub json_events: bool = false
     pub max_total_tokens: u64 = 0u64
+    pub max_tokens_per_task: u64 = 0u64
     pub max_wall_sec: u64 = 0u64
     pub fallback_standard: bool = false
 }
@@ -239,7 +240,11 @@ pub fn run_swarm(
     } else {
         spec.budget.max_wall_sec
     }
-    let max_tokens_per_task = spec.budget.max_tokens_per_task
+    let max_tokens_per_task = if ov.max_tokens_per_task > 0u64 {
+        ov.max_tokens_per_task
+    } else {
+        spec.budget.max_tokens_per_task
+    }
     let default_max_tokens = if spec.max_tokens > 0u64 {
         spec.max_tokens
     } else {
@@ -310,16 +315,8 @@ pub fn run_swarm(
         continue(i + 1u64)
     }
 
-    let per_task_token_budget = if max_tokens_per_task > 0u64 && max_total_tokens > 0u64 {
-        let fair = if max_total_tokens >= n { max_total_tokens / n } else { 1u64 }
-        if max_tokens_per_task < fair { max_tokens_per_task } else { fair }
-    } else if max_tokens_per_task > 0u64 {
-        max_tokens_per_task
-    } else if max_total_tokens > 0u64 {
-        if max_total_tokens >= n { max_total_tokens / n } else { 1u64 }
-    } else {
-        0u64
-    }
+    let per_task_token_budget = max_tokens_per_task
+    let shared_tokens = std.sync.Atomic.new<u64>(0u64)
 
     let eff_par = if max_parallel == 0u64 { 1u64 } else { max_parallel }
     let results = std.tasks.for_n_bounded<WorkerResult>(n, eff_par) { idx =>
@@ -346,8 +343,15 @@ pub fn run_swarm(
             json_events: eff_json_events,
             fallback_standard: task_fallback_standard[idx],
         }
-        run_worker_opts(task, opts)
+        run_worker_with_pool(task, opts, max_total_tokens) { delta =>
+            if delta == 0u64 {
+                shared_tokens.load(std.sync.Ordering.Acquire)
+            } else {
+                shared_tokens.fetch_add(delta, std.sync.Ordering.AcqRel) + delta
+            }
+        }
     }
+    let _ = std.sync.Atomic.into_inner(move shared_tokens)
 
     let succeeded: u64 = 0u64
     let failed: u64 = 0u64

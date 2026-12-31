@@ -10,9 +10,9 @@ priv const MAX_PARALLEL_RO_TOOLS: u64 = 8u64
 
 pub fn system_prompt_for_mode(mode: str) -> str {
     if mode == "worktree" {
-        "You are a focused coding worker operating inside an isolated git worktree. Complete your assigned slice strictly within the workspace and run relevant verification checks after edits. When done, call finish with a concise summary including concrete file paths, commands run, and any remaining uncertainties. Never print or exfiltrate secrets."
+        "You are a focused coding worker operating inside an isolated git worktree. Complete your assigned slice strictly within the workspace and run relevant verification checks after edits. Prefer targeted glob/grep (or files_with_matches) and windowed read_file (start_line/end_line) on large files to keep context focused. When done, call finish with a concise summary including concrete file paths, commands run, and any remaining uncertainties. Never print or exfiltrate secrets."
     } else {
-        "You are a focused read-only investigation worker. Inspect the workspace to answer your assigned question with concrete file paths and line references. Do not attempt writes or shell execution. When done, call finish with a concise summary of findings, evidence, and uncertainties."
+        "You are a focused read-only investigation worker. Inspect the workspace to answer your assigned question with concrete file paths and line references. Do not attempt writes or shell execution. Prefer targeted glob/grep (or files_with_matches) and windowed read_file (start_line/end_line) on large files to keep context focused. When done, call finish with a concise summary of findings, evidence, and uncertainties."
     }
 }
 
@@ -933,6 +933,7 @@ priv struct LoopConfig {
     pub max_tokens: u64
     pub temperature: f64
     pub max_tokens_budget: u64
+    pub max_run_tokens: u64 = 0u64
     pub max_wall_sec: u64
     pub fallback_models: Vec<str>
     pub progress: bool
@@ -1000,6 +1001,27 @@ priv fn format_failover_event(
         w.finish()
     } else {
         "[fw-swarm] ${meta.name} turn=${turn} failover ${from_model} -> ${to_model}"
+    }
+}
+
+priv fn format_wrapup_event(
+    json_events: bool,
+    meta: WorkerMeta,
+    turn: u64,
+    reason: str,
+) -> str {
+    if json_events {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("event", "graceful_wrapup")
+        w.field_str("run_id", meta.run_id)
+        w.field_str("worker", meta.name)
+        w.field_u64("turn", turn)
+        w.field_str("reason", reason)
+        w.end_object()
+        w.finish()
+    } else {
+        "[fw-swarm] ${meta.name} turn=${turn} wrapup reason=${reason}"
     }
 }
 
@@ -1116,6 +1138,7 @@ priv fn run_agent_loop_core(
     cfg: LoopConfig,
     exec_ro: (Vec<ParsedToolCall>, str, str, str) -> Vec<ToolOutcome> from { exec_ro },
     emit_line: (str) -> () from { emit_line },
+    on_tokens: (u64) -> u64 from { on_tokens },
 ) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let wdir = worker_dir(meta.state_dir, meta.run_id, meta.name)
     let eff_max_turns = if cfg.max_turns == 0u64 { DEFAULT_MAX_TURNS } else { cfg.max_turns }
@@ -1131,6 +1154,7 @@ priv fn run_agent_loop_core(
 
     // Build tool schemas once per worker loop instead of every turn.
     let tools_json = tool_schemas_json(meta.mode)
+    let finish_tools_json = finish_only_tools_json()
 
     let active_model = meta.model.clone()
     let candidates: Vec<str> = [active_model.clone()]
@@ -1144,6 +1168,10 @@ priv fn run_agent_loop_core(
     let err_msg = ""
     let last_finish_reason = ""
     let model_mismatch = false
+    let wrapup_active = false
+    let wrapup_attempted = false
+    let wrapup_reason = ""
+    let wrapup_fallback_err = ""
 
     // Check existing provenance for mismatch using router/auto-aware models_match.
     for p in provenance {
@@ -1158,20 +1186,50 @@ priv fn run_agent_loop_core(
     }
 
     loop (step: u64 = 0u64) {
-        if step >= eff_max_turns {
-            status = "error"
-            err_msg = "exceeded max_turns (${eff_max_turns})"
-            break
-        }
         if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
             status = "error"
             err_msg = "${ERR_BUDGET}: wall-clock deadline (${cfg.max_wall_sec}s) exceeded"
             break
         }
-        if cfg.max_tokens_budget > 0u64 && usage.total_tokens >= cfg.max_tokens_budget {
-            status = "error"
-            err_msg = "${ERR_BUDGET}: total tokens (${usage.total_tokens}) reached budget (${cfg.max_tokens_budget})"
-            break
+        if !wrapup_active {
+            let limit_hit = false
+            let limit_reason = ""
+            let limit_err = ""
+            let limit_prompt = ""
+            if step >= eff_max_turns {
+                limit_hit = true
+                limit_reason = "max_turns (${eff_max_turns})"
+                limit_err = "exceeded max_turns (${eff_max_turns})"
+                limit_prompt = "Turn limit reached (${eff_max_turns} turns). Do not call any more workspace tools. Immediately call finish (or reply directly) with a concise summary of everything you found or changed so far, concrete file:line citations, and anything still incomplete."
+            } else if cfg.max_tokens_budget > 0u64 && usage.total_tokens >= cfg.max_tokens_budget {
+                limit_hit = true
+                limit_reason = "${ERR_BUDGET}: per-task token budget (${usage.total_tokens}/${cfg.max_tokens_budget})"
+                limit_err = "${ERR_BUDGET}: total tokens (${usage.total_tokens}) reached budget (${cfg.max_tokens_budget})"
+                limit_prompt = "Per-task token budget reached (${usage.total_tokens}/${cfg.max_tokens_budget} tokens). Do not call any more workspace tools. Immediately call finish (or reply directly) with a concise summary of everything you found or changed so far, concrete file:line citations, and anything still incomplete."
+            } else if cfg.max_run_tokens > 0u64 {
+                let cur_run_tokens = on_tokens(0u64)
+                if cur_run_tokens >= cfg.max_run_tokens {
+                    limit_hit = true
+                    limit_reason = "${ERR_BUDGET}: swarm token budget (${cur_run_tokens}/${cfg.max_run_tokens})"
+                    limit_err = "${ERR_BUDGET}: swarm aggregate tokens (${cur_run_tokens}) reached max_total_tokens (${cfg.max_run_tokens})"
+                    limit_prompt = "Swarm token budget reached (${cur_run_tokens}/${cfg.max_run_tokens} tokens). Do not call any more workspace tools. Immediately call finish (or reply directly) with a concise summary of everything you found or changed so far, concrete file:line citations, and anything still incomplete."
+                }
+            }
+            if limit_hit {
+                if wrapup_attempted || turns_done == 0u64 {
+                    status = "error"
+                    err_msg = limit_err
+                    break
+                }
+                wrapup_active = true
+                wrapup_attempted = true
+                wrapup_reason = limit_reason
+                wrapup_fallback_err = limit_err
+                messages.push(make_role_message("user", limit_prompt))
+                if emit_enabled {
+                    emit_line(format_wrapup_event(cfg.json_events, meta, turns_done + 1u64, wrapup_reason))
+                }
+            }
         }
 
         let (compacted, before_b, after_b) = compact_messages_if_needed(mut messages, CONTEXT_COMPACT_THRESHOLD_BYTES)
@@ -1179,11 +1237,12 @@ priv fn run_agent_loop_core(
             emit_line(format_compacted_event(cfg.json_events, meta, turns_done + 1u64, before_b, after_b))
         }
 
+        let active_tools = if wrapup_active { finish_tools_json } else { tools_json }
         let (chosen_model, resp) = if cfg.fallback_standard {
             call_chat_with_failover_policy(
                 meta.base_url,
                 candidates,
-                |m| build_chat_request_opts(m, messages, tools_json, eff_max_tokens, cfg.temperature),
+                |m| build_chat_request_opts(m, messages, active_tools, eff_max_tokens, cfg.temperature),
                 FailoverPolicy {
                     timeout_sec: eff_timeout,
                     max_retries: 3u64,
@@ -1195,7 +1254,7 @@ priv fn run_agent_loop_core(
             call_chat_with_failover(
                 meta.base_url,
                 candidates,
-                |m| build_chat_request_opts(m, messages, tools_json, eff_max_tokens, cfg.temperature),
+                |m| build_chat_request_opts(m, messages, active_tools, eff_max_tokens, cfg.temperature),
                 eff_timeout,
                 3u64,
                 deadline_ns,
@@ -1216,23 +1275,26 @@ priv fn run_agent_loop_core(
 
         if !resp.error.is_empty() {
             status = "error"
-            if deadline_ns > 0u64 && (resp.error == "request deadline exceeded" || std.sys.Clock.now() >= deadline_ns) {
-                err_msg = "${ERR_BUDGET}: wall-clock deadline (${cfg.max_wall_sec}s) exceeded (${resp.error})"
+            let raw_err = if deadline_ns > 0u64 && (resp.error == "request deadline exceeded" || std.sys.Clock.now() >= deadline_ns) {
+                "${ERR_BUDGET}: wall-clock deadline (${cfg.max_wall_sec}s) exceeded (${resp.error})"
             } else {
-                err_msg = "Fireworks API error: ${resp.error}"
+                "Fireworks API error: ${resp.error}"
             }
+            err_msg = if wrapup_active { "${wrapup_fallback_err}; wrap-up failed: ${raw_err}" } else { raw_err }
             break
         }
         if resp.status < 200u16 || resp.status >= 300u16 {
             status = "error"
-            err_msg = "Fireworks API HTTP ${resp.status}: ${truncate_text(resp.body, 512u64)}"
+            let raw_err = "Fireworks API HTTP ${resp.status}: ${truncate_text(resp.body, 512u64)}"
+            err_msg = if wrapup_active { "${wrapup_fallback_err}; wrap-up failed: ${raw_err}" } else { raw_err }
             break
         }
 
         let parsed = try { parse_chat_response(resp.body, turns_done + 1u64)? } catch {
             e => {
                 status = "error"
-                err_msg = format_error(e)
+                let raw_err = format_error(e)
+                err_msg = if wrapup_active { "${wrapup_fallback_err}; wrap-up failed: ${raw_err}" } else { raw_err }
                 break
             }
         }
@@ -1245,6 +1307,7 @@ priv fn run_agent_loop_core(
             total_tokens: parsed.total_tokens,
         }
         usage = usage_add(usage, turn_usage)
+        let _ = on_tokens(turn_usage.total_tokens)
 
         if !parsed.returned_model.is_empty() {
             push_unique_str(mut observed_models, parsed.returned_model)
@@ -1275,17 +1338,64 @@ priv fn run_agent_loop_core(
                 messages.push(parsed.message_raw)
             }
             status = "error"
-            err_msg = "model output truncated (finish_reason=length); increase max_tokens or split task"
+            err_msg = if wrapup_active {
+                "${wrapup_fallback_err}; wrap-up output truncated (finish_reason=length)"
+            } else {
+                "model output truncated (finish_reason=length); increase max_tokens or split task"
+            }
             break
         }
 
-        // Enforce per-worker token budget cleanly without leaving unanswered tool calls.
-        if cfg.max_tokens_budget > 0u64 && usage.total_tokens > cfg.max_tokens_budget {
+        if wrapup_active {
             if parsed.tool_calls.is_empty() {
                 messages.push(parsed.message_raw)
+                status = "done"
+                summary = parsed.content
+                warnings.push("graceful wrap-up after reaching ${wrapup_reason}; returned final summary")
+                break
             }
-            status = "error"
-            err_msg = "${ERR_BUDGET}: total tokens (${usage.total_tokens}) exceeded budget (${cfg.max_tokens_budget})"
+            let n_tc = parsed.tool_calls.len()
+            let finish_idx = n_tc
+            loop (i: u64 = 0u64) {
+                if i >= n_tc { break }
+                if parsed.tool_calls[i].name == "finish" {
+                    finish_idx = i
+                    break
+                }
+                continue(i + 1u64)
+            }
+            if finish_idx >= n_tc {
+                status = "error"
+                err_msg = "${wrapup_fallback_err} (wrap-up did not call finish)"
+                break
+            }
+            let ftc = parsed.tool_calls[finish_idx]
+            let outcome = execute_tool_req(ToolExecRequest {
+                mode: meta.mode.clone(),
+                workspace: meta.workspace.clone(),
+                tool_name: ftc.name.clone(),
+                args_json: ftc.arguments.clone(),
+                state_dir: meta.state_dir.clone(),
+            })
+            if !outcome.finished {
+                status = "error"
+                err_msg = "${wrapup_fallback_err} (wrap-up finish call invalid: ${outcome.output})"
+                break
+            }
+            messages.push(parsed.message_raw)
+            loop (i: u64 = 0u64) {
+                if i >= n_tc { break }
+                let tc = parsed.tool_calls[i]
+                if i == finish_idx {
+                    messages.push(make_tool_message(tc.id, outcome.output))
+                } else {
+                    messages.push(make_tool_message(tc.id, "skipped (wrap-up only allows finish)"))
+                }
+                continue(i + 1u64)
+            }
+            status = "done"
+            summary = outcome.finish_summary
+            warnings.push("graceful wrap-up after reaching ${wrapup_reason}; returned final summary")
             break
         }
 
@@ -1295,6 +1405,9 @@ priv fn run_agent_loop_core(
         if parsed.tool_calls.is_empty() {
             status = "done"
             summary = parsed.content
+            if cfg.max_tokens_budget > 0u64 && usage.total_tokens > cfg.max_tokens_budget {
+                warnings.push("${ERR_BUDGET}: total tokens (${usage.total_tokens}) exceeded per-task budget (${cfg.max_tokens_budget})")
+            }
             break
         }
 
@@ -1331,6 +1444,9 @@ priv fn run_agent_loop_core(
             if finish_seen {
                 status = "done"
                 summary = finish_text
+                if cfg.max_tokens_budget > 0u64 && usage.total_tokens > cfg.max_tokens_budget {
+                    warnings.push("${ERR_BUDGET}: total tokens (${usage.total_tokens}) exceeded per-task budget (${cfg.max_tokens_budget})")
+                }
                 break
             }
         }
@@ -1577,14 +1693,17 @@ priv fn prepare_worker_start(
     .Ok((meta, messages, initial_warnings, cfg))
 }
 
-pub fn run_worker_opts(
+pub fn run_worker_with_pool(
     task: TaskSpec,
     opts: WorkerRunOpts,
+    max_run_tokens: u64,
+    on_tokens: (u64) -> u64 from { on_tokens },
 ) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let start_ns = std.sys.Clock.now()
     match prepare_worker_start(task, opts, start_ns) {
         .Err(err_res) => err_res,
         .Ok((meta, messages, initial_warnings, cfg)) => {
+            cfg.max_run_tokens = max_run_tokens
             run_agent_loop_core(
                 move meta,
                 move messages,
@@ -1595,9 +1714,17 @@ pub fn run_worker_opts(
                 cfg,
                 |tcs, mode, ws, sdir| exec_ro_batch_parallel(tcs, mode, ws, sdir),
                 |line| std.sys.Stdio.eprintln(line),
+                on_tokens,
             )
         },
     }
+}
+
+pub fn run_worker_opts(
+    task: TaskSpec,
+    opts: WorkerRunOpts,
+) -> WorkerResult needs { FireworksApi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    run_worker_with_pool(task, opts, 0u64, |_delta| 0u64)
 }
 
 priv struct PreparedSteer {
@@ -1748,6 +1875,7 @@ priv fn prepare_steer(
         max_tokens: DEFAULT_MAX_TOKENS,
         temperature: -1.0f64,
         max_tokens_budget: 0u64,
+        max_run_tokens: 0u64,
         max_wall_sec: 0u64,
         fallback_models,
         progress: opts.progress,
@@ -1781,6 +1909,7 @@ pub fn steer_worker_opts(
         prep.cfg,
         |tcs, mode, ws, sdir| exec_ro_batch_parallel(tcs, mode, ws, sdir),
         |line| std.sys.Stdio.eprintln(line),
+        |_delta| 0u64,
     )
 }
 

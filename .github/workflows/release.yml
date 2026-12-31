@@ -27,8 +27,9 @@ jobs:
             os: ubuntu-24.04-arm
             blood_host: linux-arm64
           - target: macos-arm64
-            os: macos-14
+            os: macos-latest
             blood_host: macos-arm64
+    continue-on-error: ${{ matrix.target == 'macos-arm64' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

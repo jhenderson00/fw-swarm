@@ -78,6 +78,7 @@ test "dispatch_cli exits 2 on zero args, exits 0 on top-level and subcommand --h
         assert help_out.contains("fw-swarm models")
         assert help_out.contains("fw-swarm resolve-model")
         assert help_out.contains("fw-swarm apply")
+        assert help_out.contains("--max-tokens-per-task")
         std.sys.Stdio.Capture.clear_stdout()
 
         // Unknown command -> exit 2
@@ -106,6 +107,9 @@ test "dispatch_cli exits 2 on zero args, exits 0 on top-level and subcommand --h
             assert rc == 0u8
             let out = std.sys.Stdio.Capture.stdout_text()?
             assert out.contains("Usage: fw-swarm ${sub}")
+            if sub == "run" {
+                assert out.contains("--max-tokens-per-task")
+            }
         }
     }
     }
@@ -392,7 +396,7 @@ test "dispatch_cli check-proxy returns structured JSON and exit 1 on unreachable
     }
 }
 
-test "dispatch_cli --version prints 0.2.0 and unknown command emits strict JSON on stdout" {
+test "dispatch_cli --version prints 0.2.1 and unknown command emits strict JSON on stdout" {
     let st = std.sync.Shared.new_mutex(CliMockState {
         models_body: cli_test_catalog(),
         chat_calls: 0u64,
@@ -406,7 +410,7 @@ test "dispatch_cli --version prints 0.2.0 and unknown command emits strict JSON 
         std.sys.Stdio.Capture.clear_stdout()
         let rc_ver = dispatch_cli(["--version"], "")
         assert rc_ver == 0u8
-        assert (std.sys.Stdio.Capture.stdout_text()?).trim() == "fw-swarm 0.2.0"
+        assert (std.sys.Stdio.Capture.stdout_text()?).trim() == "fw-swarm 0.2.1"
 
         std.sys.Stdio.Capture.clear_stdout()
         let rc_bad = dispatch_cli(["bogus-cmd"], "")
@@ -427,9 +431,12 @@ test "default_state_dir_from_env and dispatch_cli_with_state_dir plus --fallback
         .Some(c) => assert c.fallback_standard,
         .None => assert false,
     }
-    let parsed_run = parse_run_args(["run", "--spec", "s.json", "--fallback-standard"])?
+    let parsed_run = parse_run_args(["run", "--spec", "s.json", "--max-tokens-per-task", "1234", "--fallback-standard"])?
     match parsed_run {
-        .Some(c) => assert c.overrides.fallback_standard,
+        .Some(c) => {
+            assert c.overrides.fallback_standard
+            assert c.overrides.max_tokens_per_task == 1234u64
+        },
         .None => assert false,
     }
     let parsed_steer = parse_steer_args(["steer", "--run", "r1", "--worker", "a", "--message", "m", "--fallback-standard"])?
@@ -460,6 +467,29 @@ test "default_state_dir_from_env and dispatch_cli_with_state_dir plus --fallback
         assert rc == 0u8
         let meta_path = std.path.join_in(std.path.PathFlavor.Posix, worker_dir(custom_state, "env-run", "w1"), "meta.json")
         assert std.sys.Fs.exists(meta_path)?
+
+        // Verify `run --spec ... --max-tokens-per-task` passes override end-to-end (CliMockApi uses 35 tokens).
+        let spec_file = dir.join("per-task-spec.json")?
+        let spec_obj = SwarmSpec {
+            run_id: "cli-ptb",
+            state_dir: custom_state.clone(),
+            tasks: [
+                TaskSpec {
+                    name: "ptb-w",
+                    brief: "inspect",
+                    repo: dir.path(),
+                    mode: "read-only",
+                    model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                },
+            ],
+        }
+        std.sys.write_text(spec_file, std.json.encode(spec_obj))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ptb = dispatch_cli(["run", "--spec", spec_file, "--max-tokens-per-task", "20"], "")
+        assert rc_ptb == 0u8
+        let ptb_sum = std.json.decode<RunSummary>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ptb_sum.succeeded == 1u64
+        assert std.text.join(ptb_sum.workers[0].warnings, "\n").contains(ERR_BUDGET)
     }
     }
 }

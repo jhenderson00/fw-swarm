@@ -50,7 +50,7 @@ Install the latest SHA256-verified release binary into `~/.local/bin/fw-swarm` (
 curl -fsSL https://raw.githubusercontent.com/jhenderson00/fw-swarm/main/install.sh | bash
 ```
 
-Optional overrides: `FW_SWARM_VERSION=v0.2.0` (pin a release) and `FW_SWARM_INSTALL_DIR=/path/to/bin`.
+Optional overrides: `FW_SWARM_VERSION=v0.2.1` (pin a release) and `FW_SWARM_INSTALL_DIR=/path/to/bin`.
 
 ## Antigravity Remote Agent Setup
 
@@ -83,7 +83,7 @@ fw-swarm check-proxy [--base-url URL]
 fw-swarm models [--family FILTER] [--speed TIER] [--tools-only | --all] [--base-url URL] [--timeout-sec S]
 fw-swarm resolve-model [--spec SPEC] [--model MODEL] [--speed TIER] [--family FAMILY] [--list-speeds] [--base-url URL] [--timeout-sec S] [--state-dir DIR]
 fw-swarm spawn --name NAME --brief TEXT [--repo PATH] [--mode read-only|worktree] [--model ID] [--speed TIER] [--fallback-standard] [--run-id ID] [--base-ref REF] [--max-turns N] [--timeout-sec S] [--max-tokens N] [--temperature F] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
-fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
+fw-swarm run --spec FILE [--model ID] [--speed TIER] [--fallback-standard] [--max-parallel N] [--max-turns N] [--timeout-sec S] [--max-total-tokens N] [--max-tokens-per-task N] [--max-wall-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
 fw-swarm steer --run RUN_ID --worker NAME --message TEXT [--model MODEL] [--speed TIER] [--fallback-standard] [--max-turns N] [--timeout-sec S] [--state-dir DIR] [--base-url URL] [--progress] [--json-events]
 fw-swarm status --run RUN_ID [--state-dir DIR]
 fw-swarm diff --run RUN_ID --worker NAME [--state-dir DIR]
@@ -95,7 +95,7 @@ fw-swarm cleanup --run RUN_ID [--worker NAME] [--keep-branch] [--dry-run] [--pur
 
 - **`models`**: Queries `/models` and emits `{base_url, total, models, entries}` where each `ModelInfo` entry includes `id`, `base_model`, `kind`, `speed`, `supports_chat`, `supports_tools`, `context_length`, and `created`. Filter with `--family`, `--speed`, and `--tools-only` (or `--all`).
 - **`resolve-model`**: Resolves `--spec`, `--model`, `--family`, and `--speed` against `/models` (optionally cached under `--state-dir`) and lists discovered speeds (`--list-speeds`).
-- **`spawn` / `run`**: Supports `--model` and `--speed` globally or per-task in the spec JSON, `--fallback-standard` (opt-in HTTP `403` failover from spot/router tiers to the direct `standard` model), `--base-ref` for worktree creation, `--max-tokens` / `--temperature`, swarm budgets (`--max-total-tokens`, `--max-wall-sec`, or `budget` in spec JSON), and streaming progress (`--progress` human lines or `--json-events` NDJSON on `stderr`).
+- **`spawn` / `run`**: Supports `--model` and `--speed` globally or per-task in the spec JSON, `--fallback-standard` (opt-in HTTP `403` failover from spot/router tiers to the direct `standard` model), `--base-ref` for worktree creation, `--max-tokens` / `--temperature`, optional budgets (`--max-total-tokens`, `--max-tokens-per-task`, `--max-wall-sec`, or `budget` in spec JSON), and streaming progress (`--progress` human lines or `--json-events` NDJSON on `stderr`). Token budgets default to `0` (unlimited — rely on `max_turns` and `max_wall_sec` for normal runs); when `max_total_tokens` is set, workers share a dynamic run-wide atomic token pool rather than a rigid `1/N` split (use `--max-tokens-per-task` / `budget.max_tokens_per_task` for an explicit per-worker cap). Workers hitting `max_turns` or a token limit perform one graceful `finish`-only wrap-up turn so findings are preserved.
 - **`steer`**: Resumes a persisted worker conversation and optionally switches model (`--model`) or speed tier (`--speed`) mid-session while preserving provenance (and supports `--fallback-standard`).
 - **`diff` / `apply`**: `diff` outputs tracked patches plus `untracked_files`; `apply` validates (`--dry-run`) and cleanly applies both tracked patches and untracked new files into the target repo.
 - **`cleanup`**: Removes worktrees and branches (`--keep-branch` retains branches, `--dry-run` previews actions, `--purge-state` also deletes `<state_dir>/<run_id>`).

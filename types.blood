@@ -1,6 +1,6 @@
 namespace fw_swarm
 
-pub const FW_SWARM_VERSION: str = "0.2.0"
+pub const FW_SWARM_VERSION: str = "0.2.1"
 pub const DEFAULT_BASE_URL: str = "https://api.fireworks.ai/inference/v1"
 pub const DEFAULT_STATE_DIR: str = ".fw-swarm"
 pub const DEFAULT_MAX_TURNS: u64 = 16u64

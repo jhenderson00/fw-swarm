@@ -440,7 +440,7 @@ test "finish_reason length, max_turns, max_tokens_budget, and 404 model failover
         assert res.error.contains("truncated")
     }
 
-    // 2. max_turns error
+    // 2. max_turns triggers a single graceful finish-only wrap-up turn and preserves summary
     let mt_state = std.sync.Shared.new_mutex(RecordedMockState {
         step: 0u64,
         models_body: "{\"data\":[]}",
@@ -448,6 +448,11 @@ test "finish_reason length, max_turns, max_tokens_budget, and 404 model failover
             HttpResponse {
                 status: 200u16,
                 body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                error: "",
+            },
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"wrapped findings\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8,\"total_tokens\":28}}",
                 error: "",
             },
         ],
@@ -462,12 +467,17 @@ test "finish_reason length, max_turns, max_tokens_budget, and 404 model failover
             TaskSpec { name: "mt", brief: "go", repo: dir.path(), mode: "read-only", model: "m1", max_turns: 1u64 },
             WorkerRunOpts { run_id: "r-mt", base_url: DEFAULT_BASE_URL, default_model: "m1", state_dir: dir.join("state")? },
         )
-        assert res.status == "error"
-        assert res.turns == 1u64
-        assert res.error.contains("max_turns")
+        assert res.status == "done"
+        assert res.turns == 2u64
+        assert res.summary == "wrapped findings"
+        let mt_warns = std.text.join(res.warnings, "\n")
+        assert mt_warns.contains("graceful wrap-up")
+        assert mt_warns.contains("max_turns")
+        let wrap_body = std.sync.Shared.with_mutex(mt_state) { st => st.captured_bodies[1].clone() }
+        assert wrap_body.contains("\"tools\":${finish_only_tools_json()},\"tool_choice\":\"auto\"")
     }
 
-    // 3. max_tokens_budget returns ERR_BUDGET and saves state cleanly
+    // 3. max_tokens_budget on an already-finished turn preserves status="done", logs warning, and saves state
     let bud_state = std.sync.Shared.new_mutex(RecordedMockState {
         step: 0u64,
         models_body: "{\"data\":[]}",
@@ -496,8 +506,9 @@ test "finish_reason length, max_turns, max_tokens_budget, and 404 model failover
                 max_tokens_budget: 500u64,
             },
         )
-        assert res.status == "error"
-        assert res.error.contains(ERR_BUDGET)
+        assert res.status == "done"
+        assert res.summary == "done"
+        assert std.text.join(res.warnings, "\n").contains(ERR_BUDGET)
         let saved = std.sys.Fs.exists(std.path.join_in(std.path.PathFlavor.Posix, worker_dir(st_dir, "r-bud", "bud"), "result.json"))?
         assert saved
     }
@@ -536,6 +547,116 @@ test "finish_reason length, max_turns, max_tokens_budget, and 404 model failover
         assert !res.model_mismatch
         assert res.summary == "recovered"
         assert !res.warnings.is_empty()
+    }
+}
+
+test "graceful wrap-up refusal, per-task token wrap-up, and zero-turn pool guard" {
+    // 1. max_turns wrap-up refusal: model ignores finish-only prompt and calls list_files again
+    let ref_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                error: "",
+            },
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":5,\"total_tokens\":20}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let ref_layer = ref_state.share()
+    defer std.sync.Shared.release_mutex(move ref_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move ref_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-ref-")?
+        defer dir.close_quiet()
+        let st_dir = dir.join("state")?
+        let res = run_worker_opts(
+            TaskSpec { name: "refuse", brief: "go", repo: dir.path(), mode: "read-only", model: "m1", max_turns: 1u64 },
+            WorkerRunOpts { run_id: "r-ref", base_url: DEFAULT_BASE_URL, default_model: "m1", state_dir: st_dir.clone() },
+        )
+        assert res.status == "error"
+        assert res.error.contains("exceeded max_turns")
+        assert res.error.contains("did not call finish")
+        let saved_msgs = std.sys.Fs.read_text(std.path.join_in(std.path.PathFlavor.Posix, worker_dir(st_dir, "r-ref", "refuse"), "messages.json"))?
+        assert !saved_msgs.contains("\"c2\"")
+    }
+
+    // 2. max_tokens_budget multi-turn graceful wrap-up preserves summary
+    let tb_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":350,\"completion_tokens\":200,\"total_tokens\":550}}",
+                error: "",
+            },
+            HttpResponse {
+                status: 200u16,
+                body: "{\"model\":\"m1\",\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"summary\\\":\\\"token wrapped summary\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":10,\"total_tokens\":35}}",
+                error: "",
+            },
+        ],
+        captured_bodies: [],
+    })
+    let tb_layer = tb_state.share()
+    defer std.sync.Shared.release_mutex(move tb_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move tb_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-tb-")?
+        defer dir.close_quiet()
+        let res = run_worker_opts(
+            TaskSpec { name: "tb", brief: "go", repo: dir.path(), mode: "read-only", model: "m1" },
+            WorkerRunOpts {
+                run_id: "r-tb",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "m1",
+                state_dir: dir.join("state")?,
+                max_tokens_budget: 500u64,
+            },
+        )
+        assert res.status == "done"
+        assert res.turns == 2u64
+        assert res.summary == "token wrapped summary"
+        let tb_warns = std.text.join(res.warnings, "\n")
+        assert tb_warns.contains(ERR_BUDGET)
+        assert tb_warns.contains("graceful wrap-up")
+        let wrap_body = std.sync.Shared.with_mutex(tb_state) { st => st.captured_bodies[1].clone() }
+        assert wrap_body.contains("\"tools\":${finish_only_tools_json()},\"tool_choice\":\"auto\"")
+    }
+
+    // 3. run_worker_with_pool zero-turn guard skips chat API when shared pool is already exhausted
+    let zt_state = std.sync.Shared.new_mutex(RecordedMockState {
+        step: 0u64,
+        models_body: "{\"data\":[]}",
+        responses: [],
+        captured_bodies: [],
+    })
+    let zt_layer = zt_state.share()
+    defer std.sync.Shared.release_mutex(move zt_state)
+    provide { std.sys.Host, std.tasks.PoolTasks, RecordingMockApi(move zt_layer) } {
+        let dir = std.r#test.TempDir.with_prefix("fw-swarm-zt-")?
+        defer dir.close_quiet()
+        let res = run_worker_with_pool(
+            TaskSpec { name: "zt", brief: "go", repo: dir.path(), mode: "read-only", model: "m1" },
+            WorkerRunOpts {
+                run_id: "r-zt",
+                base_url: DEFAULT_BASE_URL,
+                default_model: "m1",
+                state_dir: dir.join("state")?,
+            },
+            500u64,
+            |_delta| 600u64,
+        )
+        assert res.status == "error"
+        assert res.turns == 0u64
+        assert res.error.contains(ERR_BUDGET)
+        let n_calls = std.sync.Shared.with_mutex(zt_state) { st => st.captured_bodies.len() }
+        assert n_calls == 0u64
     }
 }
 
